@@ -56,11 +56,15 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.model.ComicCharacterCredit
 import com.example.model.ComicGenre
 import com.example.model.LibraryShelfStatus
 import com.example.model.MoodTag
 import com.example.model.WorldComicItem
 import com.example.ui.ComicUiState
+import com.example.ui.WorldIssueHistoryState
+import com.example.ui.components.CharacterCastGridSection
+import com.example.ui.components.CharacterPreviewStrip
 import com.example.ui.components.RandomActionPillButton
 import com.example.ui.theme.LocalComicColors
 
@@ -77,7 +81,9 @@ fun RandomLabScreen(
     onToggleSaveWorldComic: (WorldComicItem) -> Unit,
     onSaveWorldComicWithStatus: (WorldComicItem, LibraryShelfStatus) -> Unit,
     onLoadWorldComicIssues: (WorldComicItem) -> Unit,
+    onLoadCharactersForIssue: (Int) -> Unit = {},
     onClearWorldComicIssues: () -> Unit,
+    onToggleReleaseAlert: (WorldComicItem) -> Unit = {},
     onSpinRandomAny: () -> Unit,
     onSpinRandomByMood: (MoodTag) -> Unit,
     onSpinRandomByGenre: (ComicGenre) -> Unit,
@@ -211,6 +217,15 @@ fun RandomLabScreen(
                     }
 
                     uiState.worldSpotlight?.let { spotlight ->
+                        LaunchedEffect(spotlight.id) {
+                            onLoadWorldComicIssues(spotlight)
+                        }
+                        val spotlightEditions = (uiState.worldIssueHistoryState as? WorldIssueHistoryState.Success)?.editions.orEmpty()
+                        val spotlightChars = spotlightEditions
+                            .firstOrNull { it.characters.isNotEmpty() || it.issueId != null }
+                            ?.let { ed ->
+                                ed.issueId?.let { uiState.issueCharactersMap[it] } ?: ed.characters
+                            }.orEmpty()
                         val isSaved = spotlight.id in savedMap
                         Surface(
                             shape = RoundedCornerShape(20.dp),
@@ -289,6 +304,9 @@ fun RandomLabScreen(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                     }
+                                }
+                                if (spotlightChars.isNotEmpty()) {
+                                    CharacterPreviewStrip(characters = spotlightChars)
                                 }
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -417,6 +435,30 @@ fun RandomLabScreen(
                                         maxLines = 3,
                                         overflow = TextOverflow.Ellipsis
                                     )
+
+                                    val stripChars = remember(strip.id, activeSeries) {
+                                        val panelArchetypes = strip.panels.flatMap {
+                                            listOfNotNull(it.archetype, it.secondaryArchetype)
+                                        }.toSet()
+                                        val allCast = activeSeries?.characters.orEmpty()
+                                        val matched = allCast.filter { it.archetype in panelArchetypes }
+                                            .ifEmpty { allCast }
+                                        matched.map { ch ->
+                                            ComicCharacterCredit(
+                                                id = "${strip.id}_${ch.name}",
+                                                name = ch.name,
+                                                role = ch.role,
+                                                archetype = ch.archetype,
+                                                accentHex = ch.accentHex
+                                            )
+                                        }
+                                    }
+                                    if (stripChars.isNotEmpty()) {
+                                        CharacterCastGridSection(
+                                            headerTitle = "${activeSeries?.title ?: "Comic"} #${strip.stripNumber}",
+                                            characters = stripChars
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -554,6 +596,14 @@ fun RandomLabScreen(
             item = item,
             savedStatus = savedMap[item.id]?.resolveShelfStatus(),
             historyState = uiState.worldIssueHistoryState,
+            issueCharactersMap = uiState.issueCharactersMap,
+            loadingIssueCharacterIds = uiState.loadingIssueCharacterIds,
+            issueVariantsMap = uiState.issueVariantsMap,
+            issueStoryArcsMap = uiState.issueStoryArcsMap,
+            isReleaseAlertEnabled = item.id in uiState.preferences.alertEnabledIds,
+            priceCurrency = uiState.preferences.priceCurrency,
+            onToggleReleaseAlert = { onToggleReleaseAlert(item) },
+            onLoadCharactersForIssue = onLoadCharactersForIssue,
             onSaveWithStatus = { status -> onSaveWorldComicWithStatus(item, status) },
             onToggleSave = { onToggleSaveWorldComic(item) },
             onRollRandom = {

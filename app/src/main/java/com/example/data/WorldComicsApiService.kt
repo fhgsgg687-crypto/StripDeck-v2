@@ -74,6 +74,22 @@ data class JikanPublishedDetailDto(
     val string: String? = null
 )
 
+data class JikanCharactersResponse(
+    val data: List<JikanCharacterEntryDto> = emptyList()
+)
+
+data class JikanCharacterEntryDto(
+    val character: JikanCharacterInfoDto = JikanCharacterInfoDto(),
+    val role: String = "Supporting"
+)
+
+data class JikanCharacterInfoDto(
+    @Json(name = "mal_id") val malId: Int = 0,
+    val url: String = "",
+    val images: JikanImagesDto? = null,
+    val name: String = ""
+)
+
 interface JikanApiService {
     @GET("manga")
     suspend fun searchManga(
@@ -91,6 +107,11 @@ interface JikanApiService {
     suspend fun getMangaFull(
         @Path("id") id: Int
     ): JikanMangaFullResponse
+
+    @GET("manga/{id}/characters")
+    suspend fun getMangaCharacters(
+        @Path("id") id: Int
+    ): JikanCharactersResponse
 
     companion object {
         private const val BASE_URL = "https://api.jikan.moe/v4/"

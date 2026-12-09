@@ -20,9 +20,12 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.AutoStories
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.Casino
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -33,9 +36,11 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -53,10 +58,13 @@ import com.example.model.ComicGenre
 import com.example.model.ExploreSortOption
 import com.example.model.IssueTimelineEntry
 import com.example.model.LibraryShelfStatus
+import com.example.model.ReadingOrderStep
 import com.example.model.WorldComicItem
+import com.example.ui.AiptSixMonthUiState
 import com.example.ui.ComicUiState
 import com.example.ui.components.ComicSeriesCard
 import com.example.ui.components.RandomActionPillButton
+import com.example.ui.components.ReadingOrderSection
 import com.example.ui.components.StripListPreviewCard
 import com.example.ui.theme.LocalComicColors
 
@@ -75,11 +83,18 @@ fun ExploreScreen(
     onToggleSaveWorldComic: (WorldComicItem) -> Unit,
     onSaveWorldComicWithStatus: (WorldComicItem, LibraryShelfStatus) -> Unit,
     onLoadWorldComicIssues: (WorldComicItem) -> Unit,
+    onLoadCharactersForIssue: (Int) -> Unit = {},
     onClearWorldComicIssues: () -> Unit,
+    onToggleReleaseAlert: (WorldComicItem) -> Unit = {},
+    onToggleReadingStepCompleted: (String) -> Unit = {},
+    onAddReadingStepToPullList: (ReadingOrderStep) -> Unit = {},
+    onClearStatusBanner: () -> Unit = {},
     onRollRandomComicVine: () -> Unit,
+    onOpenAiptSixMonth: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var showIssueTimeline by remember { mutableStateOf(true) }
+    val comicColors = LocalComicColors.current
+    var exploreMode by remember { mutableIntStateOf(0) } // 0 = Issues & Dates, 1 = Reading Order, 2 = Series
     var releaseFilterMode by remember { mutableStateOf(0) } // 0 = All, 1 = Upcoming, 2 = Released
     var selectedWorldIssue by remember { mutableStateOf<WorldComicItem?>(null) }
     val savedWorldMap = remember(uiState.preferences.savedWorldComics) {
@@ -141,14 +156,14 @@ fun ExploreScreen(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Release Calendar",
+                        text = if (exploreMode == 1) "Reading Order & Events" else "Release Calendar",
                         style = MaterialTheme.typography.headlineLarge
                     )
                     Text(
-                        text = if (showIssueTimeline) {
-                            "${filteredLiveCalendar.size + filteredTimeline.size} issues by release date"
-                        } else {
-                            "${uiState.filteredSeries.size} series matching"
+                        text = when (exploreMode) {
+                            0 -> "${filteredLiveCalendar.size + filteredTimeline.size} issues by release date"
+                            1 -> "${uiState.readingOrderGuides.size} multi-publisher comic reading guides"
+                            else -> "${uiState.filteredSeries.size} series matching"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -162,29 +177,133 @@ fun ExploreScreen(
                 )
             }
 
+            uiState.statusBannerMessage?.let { msg ->
+                Spacer(modifier = Modifier.height(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = comicColors.sundayYellow.copy(alpha = 0.16f),
+                    border = BorderStroke(1.dp, comicColors.sundayYellow),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = msg,
+                            style = MaterialTheme.typography.labelMedium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = onClearStatusBanner,
+                            modifier = Modifier.minimumInteractiveComponentSize()
+                        ) {
+                            Icon(Icons.Filled.Close, contentDescription = "Dismiss")
+                        }
+                    }
+                }
+            }
+
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Mode Toggle: Issues & Dates (Default) vs Series Directory
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(
-                    selected = showIssueTimeline,
-                    onClick = { showIssueTimeline = true },
-                    leadingIcon = {
-                        Icon(
-                            imageVector = Icons.Filled.CalendarMonth,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
+            val aiptCount = (uiState.aiptSolicitsState as? AiptSixMonthUiState.Success)?.items?.size ?: 0
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.2.dp, Color(0xFFA855F7).copy(alpha = 0.65f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .clickable(onClick = onOpenAiptSixMonth)
+                    .testTag("calendar_open_aipt_6m_btn")
+            ) {
+                Row(
+                    modifier = Modifier.padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.AutoAwesome,
+                        contentDescription = null,
+                        tint = Color(0xFFA855F7),
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Next 6 Months • AIPT Solicits (Marvel, DC & World)",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
-                    },
-                    label = { Text("Issues & Dates (${filteredTimeline.size})") },
-                    modifier = Modifier.testTag("explore_mode_issues")
-                )
-                FilterChip(
-                    selected = !showIssueTimeline,
-                    onClick = { showIssueTimeline = false },
-                    label = { Text("Series (${uiState.filteredSeries.size})") },
-                    modifier = Modifier.testTag("explore_mode_series")
-                )
+                        Text(
+                            text = if (aiptCount > 0) {
+                                "$aiptCount upcoming comics across Marvel, DC, Image, Dark Horse & Indie"
+                            } else {
+                                "Browse next 6 months of publisher schedules"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Surface(
+                        color = Color(0xFFA855F7),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text(
+                            text = "Open",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                            color = Color.White,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Mode Toggle: Issues & Dates vs Reading Order vs Series Directory
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                item {
+                    FilterChip(
+                        selected = exploreMode == 0,
+                        onClick = { exploreMode = 0 },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Filled.CalendarMonth,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        label = { Text("Issues & Dates (${filteredTimeline.size})") },
+                        modifier = Modifier.testTag("explore_mode_issues")
+                    )
+                }
+                item {
+                    FilterChip(
+                        selected = exploreMode == 1,
+                        onClick = { exploreMode = 1 },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Filled.AutoStories,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        label = { Text("Reading Order (${uiState.readingOrderGuides.size})") },
+                        modifier = Modifier.testTag("explore_mode_reading_order")
+                    )
+                }
+                item {
+                    FilterChip(
+                        selected = exploreMode == 2,
+                        onClick = { exploreMode = 2 },
+                        label = { Text("Series (${uiState.filteredSeries.size})") },
+                        modifier = Modifier.testTag("explore_mode_series")
+                    )
+                }
             }
 
             Spacer(modifier = Modifier.height(8.dp))
@@ -194,10 +313,10 @@ fun ExploreScreen(
                 onValueChange = onQueryChange,
                 placeholder = {
                     Text(
-                        if (showIssueTimeline) {
-                            "Search by #issue, date (Nov 18), or comic..."
-                        } else {
-                            stringResource(R.string.search_placeholder)
+                        when (exploreMode) {
+                            0 -> "Search by #issue, date (Nov 18), or comic..."
+                            1 -> "Search reading events (Doom, Secret Wars, DC All In)..."
+                            else -> stringResource(R.string.search_placeholder)
                         }
                     )
                 },
@@ -218,7 +337,7 @@ fun ExploreScreen(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            if (showIssueTimeline) {
+            if (exploreMode == 0) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
                         selected = releaseFilterMode == 0,
@@ -238,29 +357,31 @@ fun ExploreScreen(
                 }
             }
 
-            // Genre Filter Chips
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                item {
-                    FilterChip(
-                        selected = uiState.selectedGenre == null,
-                        onClick = { onSelectGenre(null) },
-                        label = { Text("All Genres") },
-                        modifier = Modifier.testTag("genre_chip_all")
-                    )
-                }
-                items(ComicGenre.entries) { genre ->
-                    FilterChip(
-                        selected = uiState.selectedGenre == genre,
-                        onClick = {
-                            onSelectGenre(if (uiState.selectedGenre == genre) null else genre)
-                        },
-                        label = { Text(genre.label) },
-                        modifier = Modifier.testTag("genre_chip_${genre.name.lowercase()}")
-                    )
+            if (exploreMode != 1) {
+                // Genre Filter Chips
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    item {
+                        FilterChip(
+                            selected = uiState.selectedGenre == null,
+                            onClick = { onSelectGenre(null) },
+                            label = { Text("All Genres") },
+                            modifier = Modifier.testTag("genre_chip_all")
+                        )
+                    }
+                    items(ComicGenre.entries) { genre ->
+                        FilterChip(
+                            selected = uiState.selectedGenre == genre,
+                            onClick = {
+                                onSelectGenre(if (uiState.selectedGenre == genre) null else genre)
+                            },
+                            label = { Text(genre.label) },
+                            modifier = Modifier.testTag("genre_chip_${genre.name.lowercase()}")
+                        )
+                    }
                 }
             }
 
-            if (!showIssueTimeline) {
+            if (exploreMode == 2) {
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(ExploreSortOption.entries) { sort ->
                         FilterChip(
@@ -274,96 +395,114 @@ fun ExploreScreen(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            if (showIssueTimeline) {
-                if (uiState.isCalendarLoading) {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                    Spacer(modifier = Modifier.height(6.dp))
-                }
-                if (filteredLiveCalendar.isEmpty() && filteredTimeline.isEmpty()) {
-                    EmptyDirectoryState(
-                        query = uiState.searchQuery,
-                        onClearFilters = onClearFilters
-                    )
-                } else {
-                    LazyColumn(
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                        contentPadding = PaddingValues(bottom = 20.dp)
-                    ) {
-                        if (filteredLiveCalendar.isNotEmpty()) {
-                            item {
-                                Text(
-                                    text = "Live Single-Issue Releases (${filteredLiveCalendar.size})",
-                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
-                                )
-                            }
-                            items(filteredLiveCalendar, key = { "exp_cv_${it.id}" }) { item ->
-                                WorldComicCard(
-                                    item = item,
-                                    savedStatus = savedWorldMap[item.id]?.resolveShelfStatus(),
-                                    onToggleSave = { onToggleSaveWorldComic(item) },
-                                    onClick = { selectedWorldIssue = item }
-                                )
-                            }
-                        }
-                        if (filteredTimeline.isNotEmpty()) {
-                            item {
-                                Text(
-                                    text = "Curated Issue Schedule (${filteredTimeline.size})",
-                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                                    modifier = Modifier.padding(top = 4.dp)
-                                )
-                            }
-                            items(filteredTimeline, key = { "exp_tl_${it.id}" }) { entry ->
-                                ExploreIssueTimelineCard(
-                                    entry = entry,
-                                    onClick = {
-                                        if (entry.stripId != null) {
-                                            onOpenStrip(entry.stripId)
-                                        } else {
-                                            onOpenSeries(entry.seriesId)
-                                        }
-                                    }
-                                )
-                            }
-                        }
+            when (exploreMode) {
+                0 -> {
+                    if (uiState.isCalendarLoading) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        Spacer(modifier = Modifier.height(6.dp))
                     }
-                }
-            } else if (uiState.filteredSeries.isEmpty() && uiState.filteredStrips.isEmpty()) {
-                EmptyDirectoryState(
-                    query = uiState.searchQuery,
-                    onClearFilters = onClearFilters
-                )
-            } else {
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    contentPadding = PaddingValues(bottom = 20.dp)
-                ) {
-                    items(uiState.filteredSeries, key = { it.id }) { series ->
-                        ComicSeriesCard(
-                            series = series,
-                            isFavorite = series.id in uiState.preferences.favoriteSeriesIds,
-                            onClick = { onOpenSeries(series.id) },
-                            onToggleFavorite = { onToggleFavoriteSeries(series.id) }
+                    if (filteredLiveCalendar.isEmpty() && filteredTimeline.isEmpty()) {
+                        EmptyDirectoryState(
+                            query = uiState.searchQuery,
+                            onClearFilters = onClearFilters
                         )
-                    }
-
-                    if (uiState.filteredStrips.isNotEmpty() && uiState.searchQuery.isNotBlank()) {
-                        item {
-                            Text(
-                                text = "Matching Issues (${uiState.filteredStrips.size})",
-                                style = MaterialTheme.typography.titleMedium,
-                                modifier = Modifier.padding(top = 8.dp)
-                            )
+                    } else {
+                        LazyColumn(
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            contentPadding = PaddingValues(bottom = 20.dp)
+                        ) {
+                            if (filteredLiveCalendar.isNotEmpty()) {
+                                item {
+                                    Text(
+                                        text = "Live Single-Issue Releases (${filteredLiveCalendar.size})",
+                                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                                    )
+                                }
+                                items(filteredLiveCalendar, key = { "exp_cv_${it.id}" }) { item ->
+                                    WorldComicCard(
+                                        item = item,
+                                        savedStatus = savedWorldMap[item.id]?.resolveShelfStatus(),
+                                        onToggleSave = { onToggleSaveWorldComic(item) },
+                                        onClick = { selectedWorldIssue = item }
+                                    )
+                                }
+                            }
+                            if (filteredTimeline.isNotEmpty()) {
+                                item {
+                                    Text(
+                                        text = "Curated Issue Schedule (${filteredTimeline.size})",
+                                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                        modifier = Modifier.padding(top = 4.dp)
+                                    )
+                                }
+                                items(filteredTimeline, key = { "exp_tl_${it.id}" }) { entry ->
+                                    ExploreIssueTimelineCard(
+                                        entry = entry,
+                                        onClick = {
+                                            if (entry.stripId != null) {
+                                                onOpenStrip(entry.stripId)
+                                            } else {
+                                                onOpenSeries(entry.seriesId)
+                                            }
+                                        }
+                                    )
+                                }
+                            }
                         }
-                        items(uiState.filteredStrips.take(8), key = { "exp_strip_${it.id}" }) { strip ->
-                            val series = uiState.allSeries.find { it.id == strip.seriesId }
-                            StripListPreviewCard(
-                                strip = strip,
-                                series = series,
-                                isBookmarked = strip.id in uiState.preferences.bookmarkedStripIds,
-                                onReadClick = { onOpenStrip(strip.id) },
-                                onToggleBookmark = { onToggleBookmarkStrip(strip.id) }
-                            )
+                    }
+                }
+
+                1 -> {
+                    ReadingOrderSection(
+                        guides = uiState.readingOrderGuides,
+                        completedStepIds = uiState.preferences.completedReadingStepIds,
+                        savedWorldIds = savedWorldMap.keys,
+                        searchQuery = uiState.searchQuery,
+                        onToggleStepCompleted = onToggleReadingStepCompleted,
+                        onAddStepToPullList = onAddReadingStepToPullList,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                else -> {
+                    if (uiState.filteredSeries.isEmpty() && uiState.filteredStrips.isEmpty()) {
+                        EmptyDirectoryState(
+                            query = uiState.searchQuery,
+                            onClearFilters = onClearFilters
+                        )
+                    } else {
+                        LazyColumn(
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            contentPadding = PaddingValues(bottom = 20.dp)
+                        ) {
+                            items(uiState.filteredSeries, key = { it.id }) { series ->
+                                ComicSeriesCard(
+                                    series = series,
+                                    isFavorite = series.id in uiState.preferences.favoriteSeriesIds,
+                                    onClick = { onOpenSeries(series.id) },
+                                    onToggleFavorite = { onToggleFavoriteSeries(series.id) }
+                                )
+                            }
+
+                            if (uiState.filteredStrips.isNotEmpty() && uiState.searchQuery.isNotBlank()) {
+                                item {
+                                    Text(
+                                        text = "Matching Issues (${uiState.filteredStrips.size})",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        modifier = Modifier.padding(top = 8.dp)
+                                    )
+                                }
+                                items(uiState.filteredStrips.take(8), key = { "exp_strip_${it.id}" }) { strip ->
+                                    val series = uiState.allSeries.find { it.id == strip.seriesId }
+                                    StripListPreviewCard(
+                                        strip = strip,
+                                        series = series,
+                                        isBookmarked = strip.id in uiState.preferences.bookmarkedStripIds,
+                                        onReadClick = { onOpenStrip(strip.id) },
+                                        onToggleBookmark = { onToggleBookmarkStrip(strip.id) }
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -379,6 +518,14 @@ fun ExploreScreen(
             item = item,
             savedStatus = savedWorldMap[item.id]?.resolveShelfStatus(),
             historyState = uiState.worldIssueHistoryState,
+            issueCharactersMap = uiState.issueCharactersMap,
+            loadingIssueCharacterIds = uiState.loadingIssueCharacterIds,
+            issueVariantsMap = uiState.issueVariantsMap,
+            issueStoryArcsMap = uiState.issueStoryArcsMap,
+            isReleaseAlertEnabled = item.id in uiState.preferences.alertEnabledIds,
+            priceCurrency = uiState.preferences.priceCurrency,
+            onToggleReleaseAlert = { onToggleReleaseAlert(item) },
+            onLoadCharactersForIssue = onLoadCharactersForIssue,
             onSaveWithStatus = { status -> onSaveWorldComicWithStatus(item, status) },
             onToggleSave = { onToggleSaveWorldComic(item) },
             onRollRandom = {

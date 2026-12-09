@@ -52,6 +52,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -63,9 +64,11 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.model.ComicCharacterCredit
 import com.example.model.ComicSeries
 import com.example.model.ComicStrip
 import com.example.ui.components.CharacterAvatarBadge
+import com.example.ui.components.CharacterCastGridSection
 import com.example.ui.components.resolveSeriesCoverRes
 import com.example.ui.theme.LocalComicColors
 
@@ -430,6 +433,30 @@ fun StripReaderScreen(
                             }
                         }
                     }
+                }
+
+                val issueCharacters = remember(strip.id, series) {
+                    val panelArchetypes = strip.panels.flatMap {
+                        listOfNotNull(it.archetype, it.secondaryArchetype)
+                    }.toSet()
+                    val allCast = series?.characters.orEmpty()
+                    val matched = allCast.filter { it.archetype in panelArchetypes }
+                        .ifEmpty { allCast }
+                    matched.map { ch ->
+                        ComicCharacterCredit(
+                            id = "${strip.id}_${ch.name}",
+                            name = ch.name,
+                            role = ch.role,
+                            archetype = ch.archetype,
+                            accentHex = ch.accentHex
+                        )
+                    }
+                }
+                if (issueCharacters.isNotEmpty()) {
+                    CharacterCastGridSection(
+                        headerTitle = "${series?.title ?: "Comic"} #${strip.stripNumber}",
+                        characters = issueCharacters
+                    )
                 }
 
                 Spacer(modifier = Modifier.height(12.dp))

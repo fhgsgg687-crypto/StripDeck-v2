@@ -47,6 +47,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.example.R
 import com.example.ui.ComicViewModel
+import com.example.ui.screens.AiptSixMonthScreen
 import com.example.ui.screens.ExploreScreen
 import com.example.ui.screens.RandomLabScreen
 import com.example.ui.screens.SavedScreen
@@ -61,6 +62,7 @@ object StripDeckRoutes {
     const val WORLD_VAULT = "world_vault"
     const val RANDOM_LAB = "random_lab"
     const val SAVED = "saved"
+    const val AIPT_RADAR = "aipt_radar"
     const val SERIES_DETAIL = "series/{seriesId}"
     const val STRIP_READER = "reader/{stripId}"
 
@@ -226,7 +228,9 @@ fun StripDeckApp(
                                 onToggleSaveWorldComic = viewModel::toggleSaveWorldComic,
                                 onSaveWorldComicWithStatus = viewModel::saveWorldComicWithStatus,
                                 onLoadWorldComicIssues = viewModel::loadWorldComicIssueHistory,
+                                onLoadCharactersForIssue = viewModel::loadCharactersForIssue,
                                 onClearWorldComicIssues = viewModel::clearWorldComicIssueHistory,
+                                onToggleReleaseAlert = viewModel::toggleComicReleaseAlert,
                                 onOpenSeries = { seriesId ->
                                     navController.navigate(StripDeckRoutes.seriesRoute(seriesId))
                                 },
@@ -234,6 +238,11 @@ fun StripDeckApp(
                                     navController.navigate(StripDeckRoutes.readerRoute(stripId))
                                 },
                                 onOpenSearchTab = { navigateTopTab(StripDeckRoutes.TODAY) },
+                                onOpenAiptSixMonth = {
+                                    navController.navigate(StripDeckRoutes.AIPT_RADAR) {
+                                        launchSingleTop = true
+                                    }
+                                },
                                 onLoadMore = viewModel::loadMoreWorldComics,
                                 onRetryLoad = viewModel::loadWorldComics
                             )
@@ -261,8 +270,36 @@ fun StripDeckApp(
                                 onToggleSaveWorldComic = viewModel::toggleSaveWorldComic,
                                 onSaveWorldComicWithStatus = viewModel::saveWorldComicWithStatus,
                                 onLoadWorldComicIssues = viewModel::loadWorldComicIssueHistory,
+                                onLoadCharactersForIssue = viewModel::loadCharactersForIssue,
                                 onClearWorldComicIssues = viewModel::clearWorldComicIssueHistory,
-                                onRollRandomComicVine = viewModel::rollRandomComicVineIssue
+                                onToggleReleaseAlert = viewModel::toggleComicReleaseAlert,
+                                onToggleReadingStepCompleted = viewModel::toggleReadingStepCompleted,
+                                onAddReadingStepToPullList = viewModel::addReadingOrderStepToPullList,
+                                onClearStatusBanner = { viewModel.setStatusBannerMessage(null) },
+                                onRollRandomComicVine = viewModel::rollRandomComicVineIssue,
+                                onOpenAiptSixMonth = {
+                                    navController.navigate(StripDeckRoutes.AIPT_RADAR) {
+                                        launchSingleTop = true
+                                    }
+                                }
+                            )
+                        }
+
+                        composable(StripDeckRoutes.AIPT_RADAR) {
+                            AiptSixMonthScreen(
+                                uiState = uiState,
+                                onBack = { navController.popBackStack() },
+                                onRefresh = { viewModel.loadAiptSixMonthSolicitations(forceRefresh = true) },
+                                onSelectPublisher = viewModel::selectAiptPublisher,
+                                onSelectMonth = viewModel::selectAiptMonth,
+                                onSearchQueryChange = viewModel::updateAiptSearchQuery,
+                                onRollRandomAipt = { viewModel.rollRandomAiptSolicit() },
+                                onToggleSaveWorldComic = viewModel::toggleSaveWorldComic,
+                                onSaveWorldComicWithStatus = viewModel::saveWorldComicWithStatus,
+                                onLoadWorldComicIssues = viewModel::loadWorldComicIssueHistory,
+                                onLoadCharactersForIssue = viewModel::loadCharactersForIssue,
+                                onClearWorldComicIssues = viewModel::clearWorldComicIssueHistory,
+                                onToggleReleaseAlert = viewModel::toggleComicReleaseAlert
                             )
                         }
 
@@ -289,7 +326,16 @@ fun StripDeckApp(
                                 onDiscoverRandomAny = {
                                     val strip = viewModel.rollRandomStripForNavigation()
                                     navController.navigate(StripDeckRoutes.readerRoute(strip.id))
-                                }
+                                },
+                                onTogglePriceCurrency = viewModel::togglePriceCurrency,
+                                onUpdateWorldComicPrice = viewModel::updateSavedWorldComicPrice,
+                                onToggleComicAlert = viewModel::toggleComicReleaseAlert,
+                                onSetGlobalAlerts = viewModel::setGlobalAlertsEnabled,
+                                onSendDigestAlert = viewModel::sendPullListDigestAlert,
+                                onExportBackupJson = { viewModel.exportBackupJson() },
+                                onImportBackupJson = viewModel::importBackupJson,
+                                onClearStatusBanner = { viewModel.setStatusBannerMessage(null) },
+                                onShowStatusBanner = viewModel::setStatusBannerMessage
                             )
                         }
 
@@ -305,7 +351,9 @@ fun StripDeckApp(
                                 onToggleSaveWorldComic = viewModel::toggleSaveWorldComic,
                                 onSaveWorldComicWithStatus = viewModel::saveWorldComicWithStatus,
                                 onLoadWorldComicIssues = viewModel::loadWorldComicIssueHistory,
+                                onLoadCharactersForIssue = viewModel::loadCharactersForIssue,
                                 onClearWorldComicIssues = viewModel::clearWorldComicIssueHistory,
+                                onToggleReleaseAlert = viewModel::toggleComicReleaseAlert,
                                 onSpinRandomAny = { viewModel.rollLabRandomStrip() },
                                 onSpinRandomByMood = { mood -> viewModel.rollLabRandomStrip(mood = mood) },
                                 onSpinRandomByGenre = { genre -> viewModel.rollLabRandomStrip(genre = genre) },
@@ -332,7 +380,9 @@ fun StripDeckApp(
                                 onToggleSaveWorldComic = viewModel::toggleSaveWorldComic,
                                 onSaveWorldComicWithStatus = viewModel::saveWorldComicWithStatus,
                                 onLoadWorldComicIssues = viewModel::loadWorldComicIssueHistory,
+                                onLoadCharactersForIssue = viewModel::loadCharactersForIssue,
                                 onClearWorldComicIssues = viewModel::clearWorldComicIssueHistory,
+                                onToggleReleaseAlert = viewModel::toggleComicReleaseAlert,
                                 onOpenSeries = { seriesId ->
                                     navController.navigate(StripDeckRoutes.seriesRoute(seriesId))
                                 },

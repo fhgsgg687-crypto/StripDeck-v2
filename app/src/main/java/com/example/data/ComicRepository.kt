@@ -1,9 +1,13 @@
 package com.example.data
 
 import com.example.BuildConfig
+import com.example.model.ComicCharacterCredit
 import com.example.model.ComicGenre
+import com.example.model.ComicReadingOrderGuide
 import com.example.model.ComicSeries
+import com.example.model.ComicStoryArcRef
 import com.example.model.ComicStrip
+import com.example.model.ComicVariantCover
 import com.example.model.ExploreSortOption
 import com.example.model.IssueTimelineEntry
 import com.example.model.LiveWebcomicStrip
@@ -12,9 +16,15 @@ import com.example.model.UpcomingStripRelease
 import com.example.model.WorldComicItem
 import com.example.model.WorldIssueEdition
 import com.example.model.WorldSource
+import com.example.model.AiptMonthOption
+import com.example.model.AiptPublisherFilter
+import com.example.model.AiptSolicitItem
 import com.example.model.XkcdComicDto
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Locale
 import kotlin.random.Random
 
 class ComicRepository(
@@ -23,11 +33,20 @@ class ComicRepository(
     private val archiveApiService: InternetArchiveApiService = InternetArchiveApiService.create(),
     private val openLibraryApiService: OpenLibraryApiService = OpenLibraryApiService.create(),
     private val comicVineApiService: ComicVineApiService = ComicVineApiService.create(),
+    private val aiptApiService: AiptApiService = AiptApiService.create(),
     private val comicVineApiKeyProvider: () -> String = { BuildConfig.COMICVINE_API_KEY }
 ) {
     companion object {
         const val COMICVINE_PLACEHOLDER = "COMICVINE_API_KEY_PLACEHOLDER"
     }
+
+    private val aiptCache = mutableMapOf<AiptPublisherFilter, List<AiptSolicitItem>>()
+    private val cvCharacterCache = mutableMapOf<Int, ComicCharacterCredit>()
+    private val issueCharacterCache = mutableMapOf<Int, List<ComicCharacterCredit>>()
+    private val issueVariantsCache = mutableMapOf<Int, List<ComicVariantCover>>()
+    private val issueStoryArcsCache = mutableMapOf<Int, List<ComicStoryArcRef>>()
+
+    fun getReadingOrderGuides(): List<ComicReadingOrderGuide> = ReadingOrderCatalog.guides
 
     private fun resolvedComicVineKey(): String =
         comicVineApiKeyProvider().trim().trim('"', '\'')
@@ -364,6 +383,26 @@ class ComicRepository(
         val cleanQuery = query.trim()
         val cvKey = resolvedComicVineKey().takeIf { isComicVineConfigured() }
 
+        if (sourceFilter == WorldSource.AIPT_SOLICITS) {
+            return@coroutineScope fetchAiptSixMonthSolicitations(AiptPublisherFilter.ALL).map { list ->
+                val filtered = if (cleanQuery.isBlank()) {
+                    list
+                } else {
+                    val ql = cleanQuery.lowercase()
+                    list.filter {
+                        it.item.title.lowercase().contains(ql) ||
+                            it.publisher.lowercase().contains(ql) ||
+                            it.item.creator.lowercase().contains(ql) ||
+                            it.monthLabel.lowercase().contains(ql) ||
+                            it.item.yearOrDate.lowercase().contains(ql)
+                    }
+                }
+                val startIdx = ((page - 1) * 20).coerceAtLeast(0)
+                if (startIdx >= filtered.size) emptyList()
+                else filtered.subList(startIdx, minOf(filtered.size, startIdx + 20)).map { it.item }
+            }
+        }
+
         if (sourceFilter == WorldSource.COMICVINE) {
             if (cvKey == null) {
                 return@coroutineScope Result.success(emptyList())
@@ -680,6 +719,105 @@ class ComicRepository(
         pool[Random.nextInt(pool.size)]
     }
 
+    fun getUpcomingSixMonthOptions(): List<AiptMonthOption> =
+        AiptSolicitationParser.buildUpcomingSixMonthWindow()
+
+    suspend fun fetchAiptSixMonthSolicitations(
+        publisherFilter: AiptPublisherFilter = AiptPublisherFilter.ALL,
+        forceRefresh: Boolean = false
+    ): Result<List<AiptSolicitItem>> = coroutineScope {
+        if (!forceRefresh) {
+            aiptCache[publisherFilter]?.let { cached ->
+                if (cached.isNotEmpty()) return@coroutineScope Result.success(cached)
+            }
+        }
+
+        val monthOptions = getUpcomingSixMonthOptions()
+        val validMonthKeys = monthOptions.map { it.key }.toSet()
+        val monthLabelByKey = monthOptions.associate { it.key to it.label }
+
+        val queriesToRun = if (publisherFilter == AiptPublisherFilter.ALL) {
+            listOf(
+                "solicitations" to 18,
+                "Marvel Comics solicitations" to 6,
+                "DC Comics solicitations" to 6,
+                "Image Comics solicitations" to 6,
+                "Dark Horse solicitations" to 5
+            )
+        } else {
+            listOf(publisherFilter.searchQuery to 12)
+        }
+
+        val postDeferreds = queriesToRun.map { (q, count) ->
+            async {
+                runCatching {
+                    aiptApiService.searchSolicitationPosts(search = q, perPage = count)
+                }
+            }
+        }
+
+        // Optional ComicVine 6-month future store_date supplement when API key is configured
+        val cvKey = resolvedComicVineKey().takeIf { isComicVineConfigured() }
+        val cvFutureDeferred = if (cvKey != null) {
+            async {
+                runCatching {
+                    val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+                    val startCal = Calendar.getInstance()
+                    val endCal = Calendar.getInstance().apply { add(Calendar.MONTH, 6) }
+                    val rangeFilter = "store_date:${fmt.format(startCal.time)}|${fmt.format(endCal.time)}"
+                    val resp = comicVineApiService.getIssues(
+                        apiKey = cvKey,
+                        sort = "store_date:asc",
+                        filter = rangeFilter,
+                        limit = 30,
+                        offset = 0
+                    )
+                    if (resp.statusCode != 1) emptyList()
+                    else resp.results.mapNotNull { dto ->
+                        val mapped = dto.toWorldComicItem(WorldSource.AIPT_SOLICITS) ?: return@mapNotNull null
+                        val pub = AiptSolicitationParser.detectPublisher("${mapped.creator} ${mapped.title}")
+                        val mk = mapped.yearOrDate.take(7).takeIf { it in validMonthKeys } ?: "upcoming"
+                        val ml = monthLabelByKey[mk] ?: "Upcoming 6M"
+                        AiptSolicitItem(
+                            item = mapped,
+                            publisher = pub,
+                            monthKey = mk,
+                            monthLabel = ml
+                        )
+                    }
+                }.getOrNull().orEmpty()
+            }
+        } else null
+
+        val postResults = postDeferreds.map { it.await() }
+        val allPosts = postResults
+            .mapNotNull { it.getOrNull() }
+            .flatten()
+            .distinctBy { it.id }
+
+        val parsedAipt = allPosts.flatMap { post ->
+            AiptSolicitationParser.parsePostToSolicitItems(post, validMonthKeys)
+        }
+        val cvExtra = cvFutureDeferred?.await().orEmpty()
+
+        val combined = (parsedAipt + cvExtra)
+            .filter { AiptSolicitationParser.matchesPublisherFilter(it.publisher, publisherFilter) }
+            .distinctBy { "${it.publisher.lowercase()}_${it.item.title.lowercase()}" }
+            .sortedWith(
+                compareBy<AiptSolicitItem> { if (it.monthKey == "upcoming") "9999-99" else it.monthKey }
+                    .thenBy { it.publisher }
+                    .thenBy { it.item.title }
+            )
+
+        if (combined.isNotEmpty()) {
+            aiptCache[publisherFilter] = combined
+            Result.success(combined)
+        } else {
+            val firstError = postResults.firstNotNullOfOrNull { it.exceptionOrNull() }
+            if (firstError != null) Result.failure(firstError) else Result.success(emptyList())
+        }
+    }
+
     suspend fun fetchLiveComicVineReleaseCalendar(page: Int = 1): Result<List<WorldComicItem>> = runCatching {
         val cvKey = resolvedComicVineKey()
         require(isComicVineConfigured()) { "COMICVINE_API_KEY is not configured" }
@@ -704,6 +842,159 @@ class ComicRepository(
             3 -> fetchRandomPublicDomainComic()
             else -> fetchRandomComicVineIssue()
         }
+    }
+
+    private fun ComicVineResourceDto.toCharacterCredit(): ComicCharacterCredit? {
+        if (id <= 0) return null
+        val charName = name?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        val img = image?.mediumUrl?.takeIf { it.isNotBlank() }
+            ?: image?.smallUrl?.takeIf { it.isNotBlank() }
+            ?: image?.thumbUrl?.takeIf { it.isNotBlank() }
+            ?: image?.superUrl?.takeIf { it.isNotBlank() }
+        val cleanDeck = deck?.replace(Regex("<[^>]*>"), " ")?.replace(Regex("\\s+"), " ")?.trim()
+        val roleLabel = realName?.trim()?.takeIf { it.isNotBlank() && !it.equals(charName, ignoreCase = true) }
+            ?: cleanDeck?.takeIf { it.isNotBlank() }?.take(48)
+            ?: publisher?.name?.trim()?.takeIf { it.isNotBlank() }
+            ?: "Character"
+        return ComicCharacterCredit(
+            id = "cv_char_$id",
+            name = charName,
+            role = roleLabel,
+            imageUrl = img
+        )
+    }
+
+    private suspend fun fetchComicVineCharactersForCredits(
+        credits: List<ComicVineNamedRefDto>,
+        cvKey: String
+    ): List<ComicCharacterCredit> {
+        val validCredits = credits.mapNotNull { ref ->
+            val cid = ref.id ?: return@mapNotNull null
+            val cname = ref.name?.trim()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            cid to cname
+        }.distinctBy { it.first }.take(16)
+        if (validCredits.isEmpty()) return emptyList()
+
+        val missingIds = validCredits.map { it.first }.filter { it !in cvCharacterCache }
+        if (missingIds.isNotEmpty()) {
+            val resp = runCatching {
+                comicVineApiService.getCharacters(
+                    apiKey = cvKey,
+                    filter = "id:${missingIds.joinToString("|")}",
+                    limit = missingIds.size
+                )
+            }.getOrNull()
+            if (resp != null && resp.statusCode == 1) {
+                resp.results.forEach { dto ->
+                    dto.toCharacterCredit()?.let { credit ->
+                        cvCharacterCache[dto.id] = credit
+                    }
+                }
+            }
+        }
+
+        return validCredits.map { (cid, cname) ->
+            cvCharacterCache[cid] ?: ComicCharacterCredit(
+                id = "cv_char_$cid",
+                name = cname,
+                role = "Appears in issue",
+                imageUrl = null
+            )
+        }
+    }
+
+    private fun ComicVineResourceDto.extractVariantCovers(fallbackCoverUrl: String? = null): List<ComicVariantCover> {
+        val mainImg = image?.superUrl?.takeIf { it.isNotBlank() }
+            ?: image?.mediumUrl?.takeIf { it.isNotBlank() }
+            ?: fallbackCoverUrl
+        return buildList {
+            if (!mainImg.isNullOrBlank()) {
+                val mainArtist = personCredits.firstOrNull {
+                    it.role?.contains("cover", ignoreCase = true) == true
+                }?.name
+                add(ComicVariantCover(caption = "Main Cover", imageUrl = mainImg, artist = mainArtist))
+            }
+            associatedImages.forEachIndexed { idx, assoc ->
+                val url = assoc.originalUrl?.trim()?.takeIf { it.isNotBlank() } ?: return@forEachIndexed
+                if (url != mainImg) {
+                    val caption = assoc.caption?.trim()?.takeIf { it.isNotBlank() }
+                        ?: assoc.tags?.trim()?.takeIf { it.isNotBlank() }
+                        ?: "Variant / Gallery #${idx + 1}"
+                    add(ComicVariantCover(caption = caption, imageUrl = url))
+                }
+            }
+        }.distinctBy { it.imageUrl ?: it.caption }
+    }
+
+    private fun ComicVineResourceDto.extractStoryArcs(): List<ComicStoryArcRef> {
+        return storyArcCredits.mapNotNull { ref ->
+            val name = ref.name?.trim()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val idStr = ref.id?.toString() ?: name.lowercase().replace(" ", "_")
+            ComicStoryArcRef(id = idStr, name = name)
+        }.distinctBy { it.name.lowercase() }
+    }
+
+    fun getCachedIssueVariants(issueId: Int): List<ComicVariantCover> = issueVariantsCache[issueId].orEmpty()
+
+    fun getCachedIssueStoryArcs(issueId: Int): List<ComicStoryArcRef> = issueStoryArcsCache[issueId].orEmpty()
+
+    suspend fun fetchCharactersForComicVineIssue(issueId: Int): Result<List<ComicCharacterCredit>> = runCatching {
+        issueCharacterCache[issueId]?.let { return@runCatching it }
+        val cvKey = resolvedComicVineKey()
+        require(isComicVineConfigured()) { "COMICVINE_API_KEY is not configured" }
+        val resp = comicVineApiService.getIssueDetail(id = issueId, apiKey = cvKey)
+        if (resp.statusCode != 1) {
+            throw IllegalStateException(resp.error.ifBlank { "ComicVine error ${resp.statusCode}" })
+        }
+        val detail = resp.results
+        val credits = detail?.characterCredits.orEmpty()
+        val resolved = fetchComicVineCharactersForCredits(credits, cvKey)
+        issueCharacterCache[issueId] = resolved
+        if (detail != null) {
+            issueVariantsCache[issueId] = detail.extractVariantCovers()
+            issueStoryArcsCache[issueId] = detail.extractStoryArcs()
+        }
+        resolved
+    }
+
+    private suspend fun searchFallbackCharactersByTitle(title: String, cvKey: String?): List<ComicCharacterCredit> {
+        val cleanTitle = title
+            .replace(Regex("\\s*\\([^)]*\\)"), "")
+            .replace(Regex("\\s*#\\d+.*$"), "")
+            .replace(Regex("\\s*(?i:vol\\.|volume|tpb|hc).*$"), "")
+            .trim()
+        if (cleanTitle.length < 2) return emptyList()
+
+        if (cvKey != null) {
+            val cvChars = runCatching {
+                comicVineApiService.searchResources(
+                    apiKey = cvKey,
+                    query = cleanTitle,
+                    resources = "character",
+                    limit = 10,
+                    page = 1
+                ).results.mapNotNull { it.toCharacterCredit() }
+            }.getOrNull().orEmpty()
+            if (cvChars.isNotEmpty()) return cvChars
+        }
+
+        return runCatching {
+            val mangaMatch = jikanApiService.searchManga(query = cleanTitle, limit = 1).data.firstOrNull()
+                ?: return@runCatching emptyList()
+            jikanApiService.getMangaCharacters(mangaMatch.malId).data
+                .take(12)
+                .mapNotNull { entry ->
+                    val cname = entry.character.name.trim().takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                    val img = entry.character.images?.jpg?.largeImageUrl
+                        ?: entry.character.images?.jpg?.imageUrl
+                    ComicCharacterCredit(
+                        id = "jikan_char_${entry.character.malId}",
+                        name = cname,
+                        role = entry.role.ifBlank { "Character" },
+                        imageUrl = img
+                    )
+                }
+        }.getOrNull().orEmpty()
     }
 
     private suspend fun fetchComicVineIssuesByTitle(title: String, cvKey: String): List<WorldIssueEdition> {
@@ -736,43 +1027,54 @@ class ComicRepository(
                 )
             }.getOrNull()
             if (volIssuesResp != null && volIssuesResp.statusCode == 1 && volIssuesResp.results.isNotEmpty()) {
-                return volIssuesResp.results
+                val sorted = volIssuesResp.results
                     .sortedByDescending { it.issueNumber?.trim()?.toDoubleOrNull() ?: -1.0 }
-                    .map { iss ->
-                        val issNum = iss.issueNumber?.takeIf { it.isNotBlank() } ?: "?"
-                        val issTitle = iss.name?.takeIf { it.isNotBlank() }
-                        val label = if (issTitle != null) "Issue #$issNum • $issTitle" else "Issue #$issNum"
-                        val relDate = iss.storeDate?.takeIf { it.isNotBlank() }
-                            ?: iss.coverDate?.takeIf { it.isNotBlank() }
-                            ?: "Indexed"
-                        WorldIssueEdition(
-                            issueOrEditionTitle = label,
-                            releaseDate = relDate,
-                            publisherOrDetail = iss.volume?.name ?: matchedVolume.name ?: cleanTitle
-                        )
-                    }
+                val firstIssueChars = sorted.firstOrNull()?.id?.let { fid ->
+                    fetchCharactersForComicVineIssue(fid).getOrNull().orEmpty()
+                }.orEmpty()
+                return sorted.mapIndexed { idx, iss ->
+                    val issNum = iss.issueNumber?.takeIf { it.isNotBlank() } ?: "?"
+                    val issTitle = iss.name?.takeIf { it.isNotBlank() }
+                    val label = if (issTitle != null) "Issue #$issNum • $issTitle" else "Issue #$issNum"
+                    val relDate = iss.storeDate?.takeIf { it.isNotBlank() }
+                        ?: iss.coverDate?.takeIf { it.isNotBlank() }
+                        ?: "Indexed"
+                    WorldIssueEdition(
+                        issueOrEditionTitle = label,
+                        releaseDate = relDate,
+                        publisherOrDetail = iss.volume?.name ?: matchedVolume.name ?: cleanTitle,
+                        issueId = iss.id.takeIf { it > 0 },
+                        characters = if (idx == 0) firstIssueChars else emptyList()
+                    )
+                }
             }
         }
 
-        return searchResp.results
+        val issueMatches = searchResp.results
             .filter { it.resourceType.equals("issue", ignoreCase = true) || !it.issueNumber.isNullOrBlank() }
             .sortedByDescending { it.issueNumber?.trim()?.toDoubleOrNull() ?: -1.0 }
-            .map { iss ->
-                val issNum = iss.issueNumber?.takeIf { it.isNotBlank() } ?: "?"
-                val vol = iss.volume?.name?.takeIf { it.isNotBlank() }
-                val issTitle = iss.name?.takeIf { it.isNotBlank() }
-                val titlePart = listOfNotNull(vol, issTitle).joinToString(": ")
-                val label = if (titlePart.isNotBlank()) "Issue #$issNum • $titlePart" else "Issue #$issNum"
-                val relDate = iss.storeDate?.takeIf { it.isNotBlank() }
-                    ?: iss.coverDate?.takeIf { it.isNotBlank() }
-                    ?: iss.startYear?.takeIf { it.isNotBlank() }
-                    ?: "Indexed"
-                WorldIssueEdition(
-                    issueOrEditionTitle = label,
-                    releaseDate = relDate,
-                    publisherOrDetail = iss.publisher?.name ?: vol ?: "ComicVine"
-                )
-            }
+        val firstMatchChars = issueMatches.firstOrNull()?.id?.let { fid ->
+            fetchCharactersForComicVineIssue(fid).getOrNull().orEmpty()
+        }.orEmpty()
+
+        return issueMatches.mapIndexed { idx, iss ->
+            val issNum = iss.issueNumber?.takeIf { it.isNotBlank() } ?: "?"
+            val vol = iss.volume?.name?.takeIf { it.isNotBlank() }
+            val issTitle = iss.name?.takeIf { it.isNotBlank() }
+            val titlePart = listOfNotNull(vol, issTitle).joinToString(": ")
+            val label = if (titlePart.isNotBlank()) "Issue #$issNum • $titlePart" else "Issue #$issNum"
+            val relDate = iss.storeDate?.takeIf { it.isNotBlank() }
+                ?: iss.coverDate?.takeIf { it.isNotBlank() }
+                ?: iss.startYear?.takeIf { it.isNotBlank() }
+                ?: "Indexed"
+            WorldIssueEdition(
+                issueOrEditionTitle = label,
+                releaseDate = relDate,
+                publisherOrDetail = iss.publisher?.name ?: vol ?: "ComicVine",
+                issueId = iss.id.takeIf { it > 0 },
+                characters = if (idx == 0) firstMatchChars else emptyList()
+            )
+        }
     }
 
     suspend fun fetchWorldComicIssueHistory(item: WorldComicItem): Result<List<WorldIssueEdition>> = runCatching {
@@ -789,8 +1091,12 @@ class ComicRepository(
 
                 val editions = editionsDeferred.await()
                 val cvIssues = cvCrossDeferred?.await().orEmpty()
-                val olMapped = editions.mapNotNull { ed ->
-                    val pubDate = ed.publishDate?.trim()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                val fallbackChars = if (cvIssues.none { it.characters.isNotEmpty() }) {
+                    searchFallbackCharactersByTitle(item.title, cvKey)
+                } else emptyList()
+
+                val olMapped = editions.mapIndexedNotNull { idx, ed ->
+                    val pubDate = ed.publishDate?.trim()?.takeIf { it.isNotBlank() } ?: return@mapIndexedNotNull null
                     val issueOrTitle = buildString {
                         val extracted = extractIssueOrVolumeLabel(ed.title)
                         if (extracted != null) {
@@ -810,7 +1116,8 @@ class ComicRepository(
                     WorldIssueEdition(
                         issueOrEditionTitle = issueOrTitle,
                         releaseDate = pubDate,
-                        publisherOrDetail = detailParts.joinToString(" • ").ifBlank { "Open Library Edition" }
+                        publisherOrDetail = detailParts.joinToString(" • ").ifBlank { "Open Library Edition" },
+                        characters = if (idx == 0 && cvIssues.isEmpty()) fallbackChars else emptyList()
                     )
                 }.distinctBy { "${it.issueOrEditionTitle}_${it.releaseDate}" }
 
@@ -820,7 +1127,8 @@ class ComicRepository(
                         WorldIssueEdition(
                             issueOrEditionTitle = item.issueLabel ?: "First Indexed Edition",
                             releaseDate = item.yearOrDate,
-                            publisherOrDetail = "${item.creator} • Open Library Catalog"
+                            publisherOrDetail = "${item.creator} • Open Library Catalog",
+                            characters = fallbackChars
                         )
                     )
                 }
@@ -836,6 +1144,10 @@ class ComicRepository(
 
                 val meta = metaDeferred.await()
                 val cvIssues = cvCrossDeferred?.await().orEmpty()
+                val fallbackChars = if (cvIssues.none { it.characters.isNotEmpty() }) {
+                    searchFallbackCharactersByTitle(item.title, cvKey)
+                } else emptyList()
+
                 val exactDate = meta?.date?.value?.trim()?.takeIf { it.isNotBlank() }
                     ?: meta?.year?.value?.trim()?.takeIf { it.isNotBlank() }
                     ?: item.yearOrDate
@@ -851,14 +1163,34 @@ class ComicRepository(
                 val primaryEntry = WorldIssueEdition(
                     issueOrEditionTitle = "$issueLabel — ${meta?.title?.value ?: item.title}",
                     releaseDate = exactDate,
-                    publisherOrDetail = detail
+                    publisherOrDetail = detail,
+                    characters = cvIssues.firstOrNull()?.characters?.ifEmpty { fallbackChars } ?: fallbackChars
                 )
                 (listOf(primaryEntry) + cvIssues).distinctBy { "${it.issueOrEditionTitle}_${it.releaseDate}" }
             }
-            item.id.startsWith("jikan_") -> {
+            item.id.startsWith("jikan_") -> coroutineScope {
                 val malId = item.id.removePrefix("jikan_").toIntOrNull()
                     ?: throw IllegalArgumentException("Invalid Jikan ID")
-                val full = jikanApiService.getMangaFull(malId).data
+                val fullDeferred = async { runCatching { jikanApiService.getMangaFull(malId).data }.getOrNull() }
+                val charsDeferred = async {
+                    runCatching { jikanApiService.getMangaCharacters(malId).data }.getOrNull().orEmpty()
+                }
+                val full = fullDeferred.await()
+                val mappedChars = charsDeferred.await()
+                    .sortedBy { if (it.role.equals("Main", ignoreCase = true)) 0 else 1 }
+                    .take(16)
+                    .mapNotNull { entry ->
+                        val cname = entry.character.name.trim().takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                        val img = entry.character.images?.jpg?.largeImageUrl
+                            ?: entry.character.images?.jpg?.imageUrl
+                        ComicCharacterCredit(
+                            id = "jikan_char_${entry.character.malId}",
+                            name = cname,
+                            role = entry.role.ifBlank { "Supporting" },
+                            imageUrl = img
+                        )
+                    }
+
                 val fromDate = full?.published?.from?.take(10)
                 val toDate = full?.published?.to?.take(10)
                 val mag = full?.serializations?.joinToString(", ") { it.name }?.takeIf { it.isNotBlank() }
@@ -869,7 +1201,8 @@ class ComicRepository(
                             WorldIssueEdition(
                                 issueOrEditionTitle = "Chapter #1 / Debut Release",
                                 releaseDate = fromDate,
-                                publisherOrDetail = "Serialized in $mag"
+                                publisherOrDetail = "Serialized in $mag",
+                                characters = mappedChars
                             )
                         )
                     }
@@ -881,7 +1214,8 @@ class ComicRepository(
                         WorldIssueEdition(
                             issueOrEditionTitle = totalSummary,
                             releaseDate = full?.published?.string ?: item.yearOrDate,
-                            publisherOrDetail = if (!toDate.isNullOrBlank()) "Ended $toDate • ${full.status ?: ""}" else (full?.status ?: "MyAnimeList Index")
+                            publisherOrDetail = if (!toDate.isNullOrBlank()) "Ended $toDate • ${full.status ?: ""}" else (full?.status ?: "MyAnimeList Index"),
+                            characters = if (fromDate.isNullOrBlank()) mappedChars else emptyList()
                         )
                     )
                 }
@@ -899,21 +1233,27 @@ class ComicRepository(
                 if (resp.statusCode != 1) {
                     throw IllegalStateException(resp.error.ifBlank { "ComicVine error ${resp.statusCode}" })
                 }
-                resp.results
+                val sorted = resp.results
                     .sortedByDescending { it.issueNumber?.trim()?.toDoubleOrNull() ?: -1.0 }
-                    .map { iss ->
-                        val issNum = iss.issueNumber?.takeIf { it.isNotBlank() } ?: "?"
-                        val issTitle = iss.name?.takeIf { it.isNotBlank() }
-                        val label = if (issTitle != null) "Issue #$issNum • $issTitle" else "Issue #$issNum"
-                        val relDate = iss.storeDate?.takeIf { it.isNotBlank() }
-                            ?: iss.coverDate?.takeIf { it.isNotBlank() }
-                            ?: item.yearOrDate
-                        WorldIssueEdition(
-                            issueOrEditionTitle = label,
-                            releaseDate = relDate,
-                            publisherOrDetail = iss.volume?.name ?: item.title
-                        )
-                    }
+                val firstIssueChars = sorted.firstOrNull()?.id?.let { fid ->
+                    fetchCharactersForComicVineIssue(fid).getOrNull().orEmpty()
+                }.orEmpty()
+
+                sorted.mapIndexed { idx, iss ->
+                    val issNum = iss.issueNumber?.takeIf { it.isNotBlank() } ?: "?"
+                    val issTitle = iss.name?.takeIf { it.isNotBlank() }
+                    val label = if (issTitle != null) "Issue #$issNum • $issTitle" else "Issue #$issNum"
+                    val relDate = iss.storeDate?.takeIf { it.isNotBlank() }
+                        ?: iss.coverDate?.takeIf { it.isNotBlank() }
+                        ?: item.yearOrDate
+                    WorldIssueEdition(
+                        issueOrEditionTitle = label,
+                        releaseDate = relDate,
+                        publisherOrDetail = iss.volume?.name ?: item.title,
+                        issueId = iss.id.takeIf { it > 0 },
+                        characters = if (idx == 0) firstIssueChars else emptyList()
+                    )
+                }
             }
             item.id.startsWith("cv_iss_") -> coroutineScope {
                 if (cvKey == null) return@coroutineScope emptyList()
@@ -924,45 +1264,77 @@ class ComicRepository(
                     throw IllegalStateException(resp.error.ifBlank { "ComicVine error ${resp.statusCode}" })
                 }
                 val detail = resp.results
+                val primaryCharactersDeferred = async {
+                    val credits = detail?.characterCredits.orEmpty()
+                    val resolved = fetchComicVineCharactersForCredits(credits, cvKey)
+                    if (resolved.isNotEmpty()) {
+                        issueCharacterCache[issueId] = resolved
+                    }
+                    resolved
+                }
+
                 val volumeId = detail?.volume?.id
-                val siblingIssues = if (volumeId != null && volumeId > 0) {
-                    runCatching {
-                        val volResp = comicVineApiService.getIssues(
-                            apiKey = cvKey,
-                            filter = "volume:$volumeId",
-                            sort = "store_date:desc",
-                            limit = 40
+                val siblingIssuesDeferred = async {
+                    if (volumeId != null && volumeId > 0) {
+                        runCatching {
+                            val volResp = comicVineApiService.getIssues(
+                                apiKey = cvKey,
+                                filter = "volume:$volumeId",
+                                sort = "store_date:desc",
+                                limit = 40
+                            )
+                            if (volResp.statusCode == 1) {
+                                volResp.results
+                                    .sortedByDescending { it.issueNumber?.trim()?.toDoubleOrNull() ?: -1.0 }
+                                    .map { iss ->
+                                        val issNum = iss.issueNumber?.takeIf { it.isNotBlank() } ?: "?"
+                                        val issTitle = iss.name?.takeIf { it.isNotBlank() }
+                                        val label = if (issTitle != null) "Issue #$issNum • $issTitle" else "Issue #$issNum"
+                                        val relDate = iss.storeDate?.takeIf { it.isNotBlank() }
+                                            ?: iss.coverDate?.takeIf { it.isNotBlank() }
+                                            ?: item.yearOrDate
+                                        WorldIssueEdition(
+                                            issueOrEditionTitle = label,
+                                            releaseDate = relDate,
+                                            publisherOrDetail = iss.volume?.name ?: item.creator,
+                                            issueId = iss.id.takeIf { it > 0 }
+                                        )
+                                    }
+                            } else emptyList()
+                        }.getOrNull().orEmpty()
+                    } else emptyList()
+                }
+
+                val primaryCharacters = primaryCharactersDeferred.await()
+                val detailVariants = detail?.extractVariantCovers(item.coverUrl).orEmpty()
+                val detailArcs = detail?.extractStoryArcs().orEmpty()
+                issueVariantsCache[issueId] = detailVariants
+                issueStoryArcsCache[issueId] = detailArcs
+
+                val siblingIssues = siblingIssuesDeferred.await().map { sib ->
+                    if (sib.issueId == issueId) {
+                        sib.copy(
+                            characters = primaryCharacters,
+                            variantCovers = detailVariants,
+                            storyArcs = detailArcs
                         )
-                        if (volResp.statusCode == 1) {
-                            volResp.results
-                                .sortedByDescending { it.issueNumber?.trim()?.toDoubleOrNull() ?: -1.0 }
-                                .map { iss ->
-                                    val issNum = iss.issueNumber?.takeIf { it.isNotBlank() } ?: "?"
-                                    val issTitle = iss.name?.takeIf { it.isNotBlank() }
-                                    val label = if (issTitle != null) "Issue #$issNum • $issTitle" else "Issue #$issNum"
-                                    val relDate = iss.storeDate?.takeIf { it.isNotBlank() }
-                                        ?: iss.coverDate?.takeIf { it.isNotBlank() }
-                                        ?: item.yearOrDate
-                                    WorldIssueEdition(
-                                        issueOrEditionTitle = label,
-                                        releaseDate = relDate,
-                                        publisherOrDetail = iss.volume?.name ?: item.creator
-                                    )
-                                }
-                        } else emptyList()
-                    }.getOrNull().orEmpty()
-                } else emptyList()
+                    } else sib
+                }
 
                 val detailCards = buildList {
-                    detail?.storeDate?.takeIf { it.isNotBlank() }?.let { storeDate ->
-                        add(
-                            WorldIssueEdition(
-                                issueOrEditionTitle = "${item.issueLabel ?: "Single Issue"} • Store Release",
-                                releaseDate = storeDate,
-                                publisherOrDetail = detail.volume?.name ?: item.creator
-                            )
+                    add(
+                        WorldIssueEdition(
+                            issueOrEditionTitle = "${item.issueLabel ?: "Single Issue"} • ${item.title}",
+                            releaseDate = detail?.storeDate?.takeIf { it.isNotBlank() }
+                                ?: detail?.coverDate?.takeIf { it.isNotBlank() }
+                                ?: item.yearOrDate,
+                            publisherOrDetail = detail?.volume?.name ?: item.creator,
+                            issueId = issueId,
+                            characters = primaryCharacters,
+                            variantCovers = detailVariants,
+                            storyArcs = detailArcs
                         )
-                    }
+                    )
                     detail?.coverDate?.takeIf { it.isNotBlank() }?.let { coverDate ->
                         add(
                             WorldIssueEdition(
@@ -997,10 +1369,30 @@ class ComicRepository(
                         WorldIssueEdition(
                             issueOrEditionTitle = item.issueLabel ?: "Single Issue",
                             releaseDate = item.yearOrDate,
-                            publisherOrDetail = item.creator
+                            publisherOrDetail = item.creator,
+                            issueId = issueId,
+                            characters = primaryCharacters
                         )
                     )
                 }
+            }
+            item.id.startsWith("aipt_") -> coroutineScope {
+                val cvCross = if (cvKey != null) {
+                    async { fetchComicVineIssuesByTitle(item.title, cvKey) }
+                } else null
+                val extra = cvCross?.await().orEmpty()
+                val fallbackChars = if (extra.none { it.characters.isNotEmpty() }) {
+                    searchFallbackCharactersByTitle(item.title, cvKey)
+                } else emptyList()
+
+                val primary = WorldIssueEdition(
+                    issueOrEditionTitle = "${item.issueLabel ?: "Solicited Issue"} • ${item.title}",
+                    releaseDate = item.yearOrDate,
+                    publisherOrDetail = "${item.creator} • AIPT 6-Month Solicitations",
+                    issueId = extra.firstOrNull()?.issueId,
+                    characters = extra.firstOrNull()?.characters?.ifEmpty { fallbackChars } ?: fallbackChars
+                )
+                (listOf(primary) + extra).distinctBy { "${it.issueOrEditionTitle}_${it.releaseDate}" }
             }
             else -> emptyList()
         }

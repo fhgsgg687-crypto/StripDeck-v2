@@ -152,5 +152,168 @@ class ExampleUnitTest {
         assertEquals("2024", mappedVolume.yearOrDate)
         assertEquals("Marvel", mappedVolume.creator)
     }
+
+    @Test
+    fun aiptSolicitationParsingAndSixMonthWindowWork() {
+        val decCal = java.util.Calendar.getInstance().apply {
+            set(2026, java.util.Calendar.DECEMBER, 9, 10, 0, 0)
+        }
+        val window = com.example.data.AiptSolicitationParser.buildUpcomingSixMonthWindow(decCal.timeInMillis)
+        assertEquals(6, window.size)
+        assertEquals("2026-12", window[0].key)
+        assertEquals("Dec 2026", window[0].label)
+        assertEquals("2027-01", window[1].key)
+        assertEquals("2027-05", window[5].key)
+        assertEquals("May 2027", window[5].label)
+
+        assertEquals("Marvel", com.example.data.AiptSolicitationParser.detectPublisher("Full February 2027 Marvel Comics solicitations"))
+        assertEquals("DC Comics", com.example.data.AiptSolicitationParser.detectPublisher("Full March 2027 DC Comics solicitations"))
+        assertEquals("Image Comics", com.example.data.AiptSolicitationParser.detectPublisher("Image Comics April 2027 Solicitations"))
+        assertEquals("Dark Horse", com.example.data.AiptSolicitationParser.detectPublisher("Dark Horse Comics May 2027 Solicits"))
+        assertEquals("BOOM! Studios", com.example.data.AiptSolicitationParser.detectPublisher("BOOM! Studios February 2027 Solicitations"))
+
+        val samplePost = com.example.data.AiptPostDto(
+            id = 99001L,
+            date = "2026-12-01T10:00:00",
+            link = "https://aiptcomics.com/2026/12/01/marvel-comics-february-2027-solicitations/",
+            title = com.example.data.AiptRenderedTextDto("Full February 2027 Marvel Comics solicitations"),
+            content = com.example.data.AiptRenderedTextDto(
+                """
+                <img src="https://aiptcomics.com/wp-content/uploads/2026/12/spidey1.jpg" />
+                <p><strong>AMAZING SPIDER-MAN #65</strong></p>
+                <p>Written by Joe Kelly</p>
+                <p>Art by Pepe Larraz</p>
+                <p>A colossal showdown hits Manhattan on February 17, 2027!</p>
+                <p>On Sale: February 17, 2027 | ${'$'}4.99</p>
+                <img src="https://aiptcomics.com/wp-content/uploads/2026/12/xmen1.jpg" />
+                <p><strong>X-MEN #14</strong></p>
+                <p>Written by Jed MacKay</p>
+                <p>On Sale: February 24, 2027 | ${'$'}3.99</p>
+                """.trimIndent()
+            )
+        )
+
+        val validKeys = window.map { it.key }.toSet()
+        val parsed = com.example.data.AiptSolicitationParser.parsePostToSolicitItems(samplePost, validKeys)
+        assertEquals(2, parsed.size)
+
+        val first = parsed[0]
+        assertEquals("Marvel", first.publisher)
+        assertEquals("2027-02", first.monthKey)
+        assertEquals("Feb 2027", first.monthLabel)
+        assertEquals("AMAZING SPIDER-MAN #65", first.item.title)
+        assertEquals("Issue #65", first.item.issueLabel)
+        assertEquals("February 17, 2027", first.item.yearOrDate)
+        assertEquals("$4.99", first.priceLabel)
+        assertEquals("https://aiptcomics.com/wp-content/uploads/2026/12/spidey1.jpg", first.item.coverUrl)
+        assertTrue(first.item.creator.contains("Joe Kelly"))
+
+        val second = parsed[1]
+        assertEquals("X-MEN #14", second.item.title)
+        assertEquals("Issue #14", second.item.issueLabel)
+        assertEquals("$3.99", second.priceLabel)
+        assertEquals("https://aiptcomics.com/wp-content/uploads/2026/12/xmen1.jpg", second.item.coverUrl)
+    }
+
+    @Test
+    fun issueByIssueCharacterCreditsModelWorks() {
+        val repo = ComicRepository()
+        val series = repo.allSeries.first()
+        val firstStrip = series.strips.first()
+        val panelArchetypes = firstStrip.panels.flatMap {
+            listOfNotNull(it.archetype, it.secondaryArchetype)
+        }.toSet()
+        val matchedCast = series.characters.filter { it.archetype in panelArchetypes }
+            .ifEmpty { series.characters }
+        assertTrue(matchedCast.isNotEmpty())
+
+        val credit = com.example.model.ComicCharacterCredit(
+            id = "cv_char_1443",
+            name = "Amadeus Cho (future)",
+            role = "Main hero",
+            imageUrl = "https://comicvine.gamespot.com/a/uploads/scale_medium/amadeus.jpg"
+        )
+        val edition = com.example.model.WorldIssueEdition(
+            issueOrEditionTitle = "Issue #1 • Worldbreaker",
+            releaseDate = "2022-11-30",
+            publisherOrDetail = "Marvel",
+            issueId = 955100,
+            characters = listOf(credit)
+        )
+        assertEquals(955100, edition.issueId)
+        assertEquals(1, edition.characters.size)
+        assertEquals("Amadeus Cho (future)", edition.characters.first().name)
+        assertEquals("Main hero", edition.characters.first().role)
+        assertTrue(edition.characters.first().imageUrl!!.startsWith("https://"))
+    }
+
+    @Test
+    fun coverPriceVariantsReadingOrderBackupAndAlertsWork() {
+        assertEquals(4.99, com.example.model.parsePriceFromText("On Sale: Feb 17, 2027 | \$4.99"))
+        assertEquals(null, com.example.model.parsePriceFromText("No price listed"))
+
+        val samplePost = com.example.data.AiptPostDto(
+            id = 88002L,
+            date = "2026-12-02T10:00:00",
+            link = "https://aiptcomics.com/2026/12/02/dc-comics-february-2027-solicitations/",
+            title = com.example.data.AiptRenderedTextDto("Full February 2027 DC Comics solicitations"),
+            content = com.example.data.AiptRenderedTextDto(
+                """
+                <img src="https://aiptcomics.com/wp-content/uploads/2026/12/batman_main.jpg" />
+                <img src="https://aiptcomics.com/wp-content/uploads/2026/12/batman_var.jpg" />
+                <p><strong>ABSOLUTE BATMAN #15</strong></p>
+                <p>Written by Scott Snyder</p>
+                <p>Cover A Nick Dragotta | Variant Cover Jim Lee</p>
+                <p>On Sale: February 10, 2027 | ${'$'}5.99</p>
+                """.trimIndent()
+            )
+        )
+        val validKeys = setOf("2027-02")
+        val parsed = com.example.data.AiptSolicitationParser.parsePostToSolicitItems(samplePost, validKeys)
+        assertEquals(1, parsed.size)
+        val batman = parsed.first().item
+        assertEquals(5.99, batman.priceUsd)
+        assertEquals(2, batman.variantCovers.size)
+        assertEquals("https://aiptcomics.com/wp-content/uploads/2026/12/batman_main.jpg", batman.variantCovers[0].imageUrl)
+        assertEquals("https://aiptcomics.com/wp-content/uploads/2026/12/batman_var.jpg", batman.variantCovers[1].imageUrl)
+
+        val repo = ComicRepository()
+        val guides = repo.getReadingOrderGuides()
+        assertTrue(guides.size >= 5)
+        assertTrue(guides.all { it.steps.isNotEmpty() })
+
+        val nowCal = java.util.Calendar.getInstance().apply {
+            set(2026, java.util.Calendar.DECEMBER, 9, 8, 0, 0)
+        }.timeInMillis
+        val futureTrigger = com.example.notifications.ReleaseAlertHelper.parseReleaseDateTriggerMillis(
+            dateText = "2027-02-17",
+            nowMillis = nowCal
+        )
+        assertTrue(futureTrigger != null && futureTrigger > nowCal)
+
+        val moshi = com.squareup.moshi.Moshi.Builder()
+            .add(com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory())
+            .build()
+        val backupAdapter = moshi.adapter(com.example.model.StripDeckBackupPayload::class.java)
+        val payload = com.example.model.StripDeckBackupPayload(
+            version = 1,
+            exportedAtEpochMs = 1796800000000L,
+            favoriteSeriesIds = listOf("marmalade_toast"),
+            bookmarkedStripIds = listOf("mt_001"),
+            readStripIds = listOf("mt_001"),
+            savedWorldComics = listOf(batman.toSavedWorldComic(LibraryShelfStatus.READING, alertEnabled = true)),
+            alertEnabledIds = listOf(batman.id),
+            completedReadingStepIds = listOf(guides.first().steps.first().id),
+            globalAlertsEnabled = true,
+            priceCurrencyName = com.example.model.PullListCurrency.INR.name
+        )
+        val json = backupAdapter.toJson(payload)
+        val decoded = backupAdapter.fromJson(json)
+        assertEquals(1, decoded?.savedWorldComics?.size)
+        assertEquals(5.99, decoded?.savedWorldComics?.first()?.resolvedPriceOrDefault())
+        assertTrue(decoded?.globalAlertsEnabled == true)
+        assertEquals("INR", decoded?.priceCurrencyName)
+    }
 }
+
 

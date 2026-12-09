@@ -6,19 +6,28 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.ComicRepository
 import com.example.data.UserComicPreferences
 import com.example.data.UserPreferencesRepository
+import com.example.model.AiptMonthOption
+import com.example.model.AiptPublisherFilter
+import com.example.model.AiptSolicitItem
+import com.example.model.ComicCharacterCredit
 import com.example.model.ComicGenre
+import com.example.model.ComicReadingOrderGuide
 import com.example.model.ComicSeries
+import com.example.model.ComicStoryArcRef
 import com.example.model.ComicStrip
+import com.example.model.ComicVariantCover
 import com.example.model.ExploreSortOption
 import com.example.model.HomeSpotlightTab
 import com.example.model.IssueTimelineEntry
 import com.example.model.LibraryShelfStatus
 import com.example.model.LiveWebcomicStrip
 import com.example.model.MoodTag
+import com.example.model.ReadingOrderStep
 import com.example.model.UpcomingStripRelease
 import com.example.model.WorldComicItem
 import com.example.model.WorldIssueEdition
 import com.example.model.WorldSource
+import com.example.notifications.ReleaseAlertHelper
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -43,6 +52,12 @@ sealed interface WorldIssueHistoryState {
     data object Loading : WorldIssueHistoryState
     data class Success(val editions: List<WorldIssueEdition>) : WorldIssueHistoryState
     data class Error(val message: String) : WorldIssueHistoryState
+}
+
+sealed interface AiptSixMonthUiState {
+    data object Loading : AiptSixMonthUiState
+    data class Success(val items: List<AiptSolicitItem>) : AiptSixMonthUiState
+    data class Error(val message: String) : AiptSixMonthUiState
 }
 
 data class ComicUiState(
@@ -72,7 +87,19 @@ data class ComicUiState(
     val isCalendarLoading: Boolean = false,
     val worldIssueHistoryState: WorldIssueHistoryState = WorldIssueHistoryState.Idle,
     val homeSpotlightTab: HomeSpotlightTab = HomeSpotlightTab.FOR_YOU,
-    val isComicVineConfigured: Boolean = false
+    val isComicVineConfigured: Boolean = false,
+    val aiptMonthOptions: List<AiptMonthOption> = emptyList(),
+    val selectedAiptPublisher: AiptPublisherFilter = AiptPublisherFilter.ALL,
+    val selectedAiptMonthKey: String? = null,
+    val aiptSearchQuery: String = "",
+    val aiptSolicitsState: AiptSixMonthUiState = AiptSixMonthUiState.Loading,
+    val aiptRandomSpotlight: AiptSolicitItem? = null,
+    val issueCharactersMap: Map<Int, List<ComicCharacterCredit>> = emptyMap(),
+    val loadingIssueCharacterIds: Set<Int> = emptySet(),
+    val issueVariantsMap: Map<Int, List<ComicVariantCover>> = emptyMap(),
+    val issueStoryArcsMap: Map<Int, List<ComicStoryArcRef>> = emptyMap(),
+    val readingOrderGuides: List<ComicReadingOrderGuide> = emptyList(),
+    val statusBannerMessage: String? = null
 )
 
 class ComicViewModel(application: Application) : AndroidViewModel(application) {
@@ -90,7 +117,9 @@ class ComicViewModel(application: Application) : AndroidViewModel(application) {
             upcomingStrips = repository.getUpcomingStripSchedule(),
             issueCalendar = repository.getChronologicalIssueCalendar(),
             worldSourceFilter = if (repository.isComicVineConfigured()) WorldSource.COMICVINE else null,
-            isComicVineConfigured = repository.isComicVineConfigured()
+            isComicVineConfigured = repository.isComicVineConfigured(),
+            aiptMonthOptions = repository.getUpcomingSixMonthOptions(),
+            readingOrderGuides = repository.getReadingOrderGuides()
         )
     )
     val uiState: StateFlow<ComicUiState> = _uiState.asStateFlow()
@@ -102,6 +131,7 @@ class ComicViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         loadWorldComics()
+        loadAiptSixMonthSolicitations()
         if (repository.isComicVineConfigured()) {
             loadLiveCalendarIssues()
         }
@@ -480,7 +510,38 @@ class ComicViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(worldIssueHistoryState = WorldIssueHistoryState.Loading) }
             val result = repository.fetchWorldComicIssueHistory(item)
             _uiState.update { state ->
+                val editions = result.getOrNull().orEmpty()
+                val preloadedChars = buildMap {
+                    putAll(state.issueCharactersMap)
+                    editions.forEach { ed ->
+                        val iid = ed.issueId
+                        if (iid != null && ed.characters.isNotEmpty()) {
+                            put(iid, ed.characters)
+                        }
+                    }
+                }
+                val preloadedVariants = buildMap {
+                    putAll(state.issueVariantsMap)
+                    editions.forEach { ed ->
+                        val iid = ed.issueId
+                        if (iid != null && ed.variantCovers.isNotEmpty()) {
+                            put(iid, ed.variantCovers)
+                        }
+                    }
+                }
+                val preloadedArcs = buildMap {
+                    putAll(state.issueStoryArcsMap)
+                    editions.forEach { ed ->
+                        val iid = ed.issueId
+                        if (iid != null && ed.storyArcs.isNotEmpty()) {
+                            put(iid, ed.storyArcs)
+                        }
+                    }
+                }
                 state.copy(
+                    issueCharactersMap = preloadedChars,
+                    issueVariantsMap = preloadedVariants,
+                    issueStoryArcsMap = preloadedArcs,
                     worldIssueHistoryState = result.fold(
                         onSuccess = { WorldIssueHistoryState.Success(it) },
                         onFailure = {
@@ -494,7 +555,243 @@ class ComicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun loadCharactersForIssue(issueId: Int) {
+        val current = _uiState.value
+        if (issueId in current.issueCharactersMap || issueId in current.loadingIssueCharacterIds) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(loadingIssueCharacterIds = it.loadingIssueCharacterIds + issueId) }
+            val result = repository.fetchCharactersForComicVineIssue(issueId)
+            val variants = repository.getCachedIssueVariants(issueId)
+            val arcs = repository.getCachedIssueStoryArcs(issueId)
+            _uiState.update { state ->
+                val resolved = result.getOrNull().orEmpty()
+                state.copy(
+                    loadingIssueCharacterIds = state.loadingIssueCharacterIds - issueId,
+                    issueCharactersMap = if (result.isSuccess) {
+                        state.issueCharactersMap + (issueId to resolved)
+                    } else {
+                        state.issueCharactersMap
+                    },
+                    issueVariantsMap = if (variants.isNotEmpty()) {
+                        state.issueVariantsMap + (issueId to variants)
+                    } else state.issueVariantsMap,
+                    issueStoryArcsMap = if (arcs.isNotEmpty()) {
+                        state.issueStoryArcsMap + (issueId to arcs)
+                    } else state.issueStoryArcsMap
+                )
+            }
+        }
+    }
+
     fun clearWorldComicIssueHistory() {
-        _uiState.update { it.copy(worldIssueHistoryState = WorldIssueHistoryState.Idle) }
+        _uiState.update {
+            it.copy(
+                worldIssueHistoryState = WorldIssueHistoryState.Idle,
+                loadingIssueCharacterIds = emptySet()
+            )
+        }
+    }
+
+    fun loadAiptSixMonthSolicitations(forceRefresh: Boolean = false) {
+        val publisher = _uiState.value.selectedAiptPublisher
+        viewModelScope.launch {
+            _uiState.update { it.copy(aiptSolicitsState = AiptSixMonthUiState.Loading) }
+            val result = repository.fetchAiptSixMonthSolicitations(
+                publisherFilter = publisher,
+                forceRefresh = forceRefresh
+            )
+            _uiState.update { state ->
+                state.copy(
+                    aiptSolicitsState = result.fold(
+                        onSuccess = { AiptSixMonthUiState.Success(it) },
+                        onFailure = {
+                            AiptSixMonthUiState.Error(
+                                it.localizedMessage ?: "Unable to fetch AIPT 6-month solicitations"
+                            )
+                        }
+                    )
+                )
+            }
+        }
+    }
+
+    fun selectAiptPublisher(filter: AiptPublisherFilter) {
+        _uiState.update { it.copy(selectedAiptPublisher = filter, aiptRandomSpotlight = null) }
+        loadAiptSixMonthSolicitations()
+    }
+
+    fun selectAiptMonth(monthKey: String?) {
+        _uiState.update { it.copy(selectedAiptMonthKey = monthKey, aiptRandomSpotlight = null) }
+    }
+
+    fun updateAiptSearchQuery(query: String) {
+        _uiState.update { it.copy(aiptSearchQuery = query) }
+    }
+
+    fun rollRandomAiptSolicit(): AiptSolicitItem? {
+        val current = _uiState.value
+        val items = (current.aiptSolicitsState as? AiptSixMonthUiState.Success)?.items.orEmpty()
+        if (items.isEmpty()) return null
+        val q = current.aiptSearchQuery.trim().lowercase()
+        val filtered = items.filter { entry ->
+            val matchesMonth = current.selectedAiptMonthKey == null || entry.monthKey == current.selectedAiptMonthKey
+            val matchesQuery = q.isEmpty() ||
+                entry.item.title.lowercase().contains(q) ||
+                entry.publisher.lowercase().contains(q) ||
+                entry.item.creator.lowercase().contains(q) ||
+                entry.monthLabel.lowercase().contains(q)
+            matchesMonth && matchesQuery
+        }.ifEmpty { items }
+
+        val currentId = current.aiptRandomSpotlight?.item?.id
+        val pool = filtered.filter { it.item.id != currentId }.ifEmpty { filtered }
+        val picked = pool.random()
+        _uiState.update { it.copy(aiptRandomSpotlight = picked) }
+        recordRandomRoll(picked.item.id)
+        return picked
+    }
+
+    fun toggleComicReleaseAlert(item: WorldComicItem) {
+        val context = getApplication<Application>().applicationContext
+        val currentlyEnabled = item.id in _uiState.value.preferences.alertEnabledIds
+        val nextEnabled = !currentlyEnabled
+        viewModelScope.launch {
+            if (_uiState.value.preferences.savedWorldComics.none { it.id == item.id }) {
+                prefsRepository.saveOrUpdateWorldComic(item, LibraryShelfStatus.READING)
+            }
+            prefsRepository.setComicAlertEnabled(item.id, nextEnabled)
+            if (nextEnabled) {
+                ReleaseAlertHelper.scheduleComicReleaseAlert(
+                    context = context,
+                    comicId = item.id,
+                    comicTitle = item.title,
+                    releaseDate = item.yearOrDate
+                )
+                _uiState.update {
+                    it.copy(statusBannerMessage = "Release day alert set for ${item.title} (${item.yearOrDate})")
+                }
+            } else {
+                ReleaseAlertHelper.cancelComicReleaseAlert(context, item.id)
+                _uiState.update {
+                    it.copy(statusBannerMessage = "Release alert turned off for ${item.title}")
+                }
+            }
+        }
+    }
+
+    fun setGlobalAlertsEnabled(enabled: Boolean) {
+        val context = getApplication<Application>().applicationContext
+        viewModelScope.launch {
+            prefsRepository.setGlobalAlertsEnabled(enabled)
+            val saved = _uiState.value.preferences.savedWorldComics
+            if (enabled) {
+                saved.filter { it.resolveShelfStatus() == LibraryShelfStatus.READING || it.alertEnabled }
+                    .forEach { comic ->
+                        ReleaseAlertHelper.scheduleComicReleaseAlert(
+                            context = context,
+                            comicId = comic.id,
+                            comicTitle = comic.title,
+                            releaseDate = comic.yearOrDate
+                        )
+                    }
+                val sent = ReleaseAlertHelper.postPullListDigestNotification(
+                    context = context,
+                    savedComics = saved,
+                    alertEnabledIds = _uiState.value.preferences.alertEnabledIds
+                )
+                _uiState.update {
+                    it.copy(
+                        statusBannerMessage = if (sent) {
+                            "Release alerts active! Check your notification tray for your Pull List summary."
+                        } else {
+                            "Release alerts saved. Grant notification permission in Android Settings to show alerts."
+                        }
+                    )
+                }
+            } else {
+                saved.forEach { ReleaseAlertHelper.cancelComicReleaseAlert(context, it.id) }
+                _uiState.update { it.copy(statusBannerMessage = "Global release alerts paused.") }
+            }
+        }
+    }
+
+    fun sendPullListDigestAlert() {
+        val context = getApplication<Application>().applicationContext
+        val prefs = _uiState.value.preferences
+        val sent = ReleaseAlertHelper.postPullListDigestNotification(
+            context = context,
+            savedComics = prefs.savedWorldComics,
+            alertEnabledIds = prefs.alertEnabledIds
+        )
+        _uiState.update {
+            it.copy(
+                statusBannerMessage = if (sent) {
+                    "Release digest notification posted!"
+                } else {
+                    "Allow notification permission first to receive Release Day alerts."
+                }
+            )
+        }
+    }
+
+    fun togglePriceCurrency() {
+        viewModelScope.launch {
+            prefsRepository.togglePriceCurrency()
+        }
+    }
+
+    fun updateSavedWorldComicPrice(id: String, priceUsd: Double?) {
+        viewModelScope.launch {
+            prefsRepository.updateSavedWorldComicPrice(id, priceUsd)
+        }
+    }
+
+    fun toggleReadingStepCompleted(stepId: String) {
+        viewModelScope.launch {
+            prefsRepository.toggleReadingStepCompleted(stepId)
+        }
+    }
+
+    fun addReadingOrderStepToPullList(step: ReadingOrderStep) {
+        val item = WorldComicItem(
+            id = "ro_${step.id}",
+            source = WorldSource.AIPT_SOLICITS,
+            title = step.issueTitle,
+            creator = step.publisher,
+            yearOrDate = step.releaseYearOrDate,
+            issueLabel = step.roleLabel,
+            genres = listOf(step.publisher, "Reading Order"),
+            synopsis = step.summary,
+            coverUrl = null,
+            statsLabel = "Reading Order • ${step.publisher} • \$${String.format(java.util.Locale.US, "%.2f", step.priceUsd)}",
+            externalReadUrl = "https://comicvine.gamespot.com/",
+            priceUsd = step.priceUsd
+        )
+        viewModelScope.launch {
+            prefsRepository.saveOrUpdateWorldComic(item, LibraryShelfStatus.READING)
+            _uiState.update {
+                it.copy(statusBannerMessage = "Added \"${step.issueTitle}\" to your Pull List!")
+            }
+        }
+    }
+
+    suspend fun exportBackupJson(): String = prefsRepository.exportBackupJson()
+
+    fun importBackupJson(json: String) {
+        viewModelScope.launch {
+            val result = prefsRepository.importBackupJson(json)
+            _uiState.update { state ->
+                state.copy(
+                    statusBannerMessage = result.fold(
+                        onSuccess = { count -> "Backup restored! Merged $count collection & pull list entries." },
+                        onFailure = { err -> "Could not restore backup: ${err.localizedMessage ?: "Invalid JSON"}" }
+                    )
+                )
+            }
+        }
+    }
+
+    fun setStatusBannerMessage(message: String?) {
+        _uiState.update { it.copy(statusBannerMessage = message) }
     }
 }

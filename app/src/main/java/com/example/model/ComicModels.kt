@@ -120,12 +120,29 @@ enum class ExploreSortOption(val label: String) {
 
 enum class WorldSource(val label: String) {
     COMICVINE("ComicVine Issues"),
+    AIPT_SOLICITS("AIPT 6M Solicits"),
     WORLD_CATALOG("Global Comics & Books"),
     UPCOMING("Upcoming Releases"),
     PUBLIC_DOMAIN("Public Domain Vault"),
     MANGA("Manga (Japan)"),
     MANHWA("Manhwa (Korea)"),
     MANHUA("Manhua (China)")
+}
+
+data class ComicVariantCover(
+    val caption: String,
+    val imageUrl: String? = null,
+    val artist: String? = null
+)
+
+data class ComicStoryArcRef(
+    val id: String,
+    val name: String
+)
+
+enum class PullListCurrency(val symbol: String, val label: String) {
+    USD("$", "USD ($)"),
+    INR("₹", "INR (₹)")
 }
 
 data class WorldComicItem(
@@ -139,13 +156,30 @@ data class WorldComicItem(
     val synopsis: String,
     val coverUrl: String?,
     val statsLabel: String,
-    val externalReadUrl: String
+    val externalReadUrl: String,
+    val priceUsd: Double? = null,
+    val variantCovers: List<ComicVariantCover> = emptyList(),
+    val storyArcs: List<ComicStoryArcRef> = emptyList()
+)
+
+data class ComicCharacterCredit(
+    val id: String,
+    val name: String,
+    val role: String = "Appears in issue",
+    val imageUrl: String? = null,
+    val archetype: CharacterArchetype? = null,
+    val accentHex: Long? = null
 )
 
 data class WorldIssueEdition(
     val issueOrEditionTitle: String,
     val releaseDate: String,
-    val publisherOrDetail: String
+    val publisherOrDetail: String,
+    val issueId: Int? = null,
+    val characters: List<ComicCharacterCredit> = emptyList(),
+    val variantCovers: List<ComicVariantCover> = emptyList(),
+    val storyArcs: List<ComicStoryArcRef> = emptyList(),
+    val priceUsd: Double? = null
 )
 
 data class IssueTimelineEntry(
@@ -201,13 +235,17 @@ data class SavedWorldComic(
     val statsLabel: String,
     val externalReadUrl: String,
     val shelfStatusName: String = LibraryShelfStatus.COLLECTED.name,
-    val addedAtEpochMs: Long = 0L
+    val addedAtEpochMs: Long = 0L,
+    val priceUsd: Double? = null,
+    val alertEnabled: Boolean = false
 ) {
     fun resolveSource(): WorldSource =
         WorldSource.entries.firstOrNull { it.name == sourceName } ?: WorldSource.WORLD_CATALOG
 
     fun resolveShelfStatus(): LibraryShelfStatus =
         LibraryShelfStatus.entries.firstOrNull { it.name == shelfStatusName } ?: LibraryShelfStatus.COLLECTED
+
+    fun resolvedPriceOrDefault(): Double = priceUsd ?: parsePriceFromText("$statsLabel ${genres.joinToString(" ")}") ?: 3.99
 
     fun toWorldComicItem(): WorldComicItem = WorldComicItem(
         id = id,
@@ -220,8 +258,15 @@ data class SavedWorldComic(
         synopsis = synopsis,
         coverUrl = coverUrl,
         statsLabel = statsLabel,
-        externalReadUrl = externalReadUrl
+        externalReadUrl = externalReadUrl,
+        priceUsd = priceUsd
     )
+}
+
+fun parsePriceFromText(text: String?): Double? {
+    if (text.isNullOrBlank()) return null
+    val match = Regex("""\$(\d+(?:\.\d{1,2})?)""").find(text) ?: return null
+    return match.groupValues.getOrNull(1)?.toDoubleOrNull()
 }
 
 data class SavedWorldComicLibrary(
@@ -230,7 +275,8 @@ data class SavedWorldComicLibrary(
 
 fun WorldComicItem.toSavedWorldComic(
     shelfStatus: LibraryShelfStatus = LibraryShelfStatus.COLLECTED,
-    addedAtEpochMs: Long = System.currentTimeMillis()
+    addedAtEpochMs: Long = System.currentTimeMillis(),
+    alertEnabled: Boolean = false
 ): SavedWorldComic = SavedWorldComic(
     id = id,
     sourceName = source.name,
@@ -244,6 +290,70 @@ fun WorldComicItem.toSavedWorldComic(
     statsLabel = statsLabel,
     externalReadUrl = externalReadUrl,
     shelfStatusName = shelfStatus.name,
-    addedAtEpochMs = addedAtEpochMs
+    addedAtEpochMs = addedAtEpochMs,
+    priceUsd = priceUsd ?: parsePriceFromText("$statsLabel ${genres.joinToString(" ")}"),
+    alertEnabled = alertEnabled
 )
+
+enum class AiptPublisherFilter(val label: String, val searchQuery: String) {
+    ALL("All Publishers", "solicitations"),
+    MARVEL("Marvel", "Marvel Comics solicitations"),
+    DC("DC Comics", "DC Comics solicitations"),
+    IMAGE("Image Comics", "Image Comics solicitations"),
+    DARK_HORSE("Dark Horse", "Dark Horse solicitations"),
+    IDW("IDW", "IDW Publishing solicitations"),
+    BOOM("BOOM! Studios", "BOOM Studios solicitations"),
+    DYNAMITE("Dynamite", "Dynamite solicitations"),
+    ONI_PRESS("Oni Press", "Oni Press solicitations"),
+    WORLD_INDIE("World & Indie", "full solicitations")
+}
+
+data class AiptMonthOption(
+    val key: String,
+    val label: String
+)
+
+data class AiptSolicitItem(
+    val item: WorldComicItem,
+    val publisher: String,
+    val monthKey: String,
+    val monthLabel: String,
+    val priceLabel: String? = null
+)
+
+data class ReadingOrderStep(
+    val id: String,
+    val orderNumber: Int,
+    val issueTitle: String,
+    val releaseYearOrDate: String,
+    val roleLabel: String,
+    val summary: String,
+    val publisher: String,
+    val priceUsd: Double = 3.99
+)
+
+data class ComicReadingOrderGuide(
+    val id: String,
+    val title: String,
+    val publisher: String,
+    val eraLabel: String,
+    val accentHex: Long,
+    val summary: String,
+    val steps: List<ReadingOrderStep>
+)
+
+data class StripDeckBackupPayload(
+    val version: Int = 1,
+    val exportedAtEpochMs: Long = System.currentTimeMillis(),
+    val favoriteSeriesIds: List<String> = emptyList(),
+    val bookmarkedStripIds: List<String> = emptyList(),
+    val readStripIds: List<String> = emptyList(),
+    val savedWorldComics: List<SavedWorldComic> = emptyList(),
+    val alertEnabledIds: List<String> = emptyList(),
+    val completedReadingStepIds: List<String> = emptyList(),
+    val globalAlertsEnabled: Boolean = false,
+    val priceCurrencyName: String = PullListCurrency.USD.name
+)
+
+
 

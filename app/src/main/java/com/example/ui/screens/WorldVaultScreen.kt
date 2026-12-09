@@ -1,5 +1,10 @@
 package com.example.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -38,11 +43,15 @@ import androidx.compose.material.icons.filled.Casino
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.MenuBook
+import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material.icons.filled.NotificationsNone
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -72,25 +81,36 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
 import com.example.R
+import com.example.model.ComicCharacterCredit
+import com.example.model.ComicStoryArcRef
+import com.example.model.ComicVariantCover
 import com.example.model.HomeSpotlightTab
 import com.example.model.IssueTimelineEntry
 import com.example.model.LibraryShelfStatus
+import com.example.model.PullListCurrency
 import com.example.model.UpcomingStripRelease
 import com.example.model.WorldComicItem
 import com.example.model.WorldSource
+import com.example.model.parsePriceFromText
+import com.example.ui.AiptSixMonthUiState
 import com.example.ui.ComicUiState
 import com.example.ui.WorldIssueHistoryState
 import com.example.ui.WorldVaultUiState
+import com.example.ui.components.CharacterCastGridSection
+import com.example.ui.components.CharacterPreviewStrip
 import com.example.ui.components.RandomActionPillButton
 import com.example.ui.theme.LocalComicColors
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -109,10 +129,13 @@ fun WorldVaultScreen(
     onToggleSaveWorldComic: (WorldComicItem) -> Unit,
     onSaveWorldComicWithStatus: (WorldComicItem, LibraryShelfStatus) -> Unit,
     onLoadWorldComicIssues: (WorldComicItem) -> Unit,
+    onLoadCharactersForIssue: (Int) -> Unit = {},
     onClearWorldComicIssues: () -> Unit,
+    onToggleReleaseAlert: (WorldComicItem) -> Unit = {},
     onOpenSeries: (String) -> Unit,
     onOpenStrip: (String) -> Unit,
     onOpenSearchTab: () -> Unit,
+    onOpenAiptSixMonth: () -> Unit,
     onLoadMore: () -> Unit,
     onRetryLoad: () -> Unit,
     modifier: Modifier = Modifier
@@ -328,6 +351,161 @@ fun WorldVaultScreen(
                     )
                     if (uiState.isWorldRandomLoading) {
                         LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                    uiState.worldSpotlight?.let { spotlight ->
+                        LaunchedEffect(spotlight.id) {
+                            onLoadWorldComicIssues(spotlight)
+                        }
+                        val editions = (uiState.worldIssueHistoryState as? WorldIssueHistoryState.Success)?.editions.orEmpty()
+                        val chars = editions
+                            .firstOrNull { it.characters.isNotEmpty() || it.issueId != null }
+                            ?.let { ed ->
+                                ed.issueId?.let { uiState.issueCharactersMap[it] } ?: ed.characters
+                            }.orEmpty()
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(1.2.dp, comicColors.sundayYellow.copy(alpha = 0.65f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .clickable { selectedItem = spotlight }
+                                .testTag("home_random_spotlight_chars_card")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Random Pick: ${spotlight.title}",
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = comicColors.sundayYellow,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = "Issue Cast →",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                                if (chars.isNotEmpty()) {
+                                    CharacterPreviewStrip(characters = chars)
+                                } else {
+                                    Text(
+                                        text = "Tap to view issue-by-issue characters & release dates",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Dedicated 6-Month AIPT Publisher Radar Section (Marvel, DC & World Publishers)
+            item {
+                val aiptItems = (uiState.aiptSolicitsState as? AiptSixMonthUiState.Success)?.items.orEmpty()
+                val monthRange = remember(uiState.aiptMonthOptions) {
+                    val f = uiState.aiptMonthOptions.firstOrNull()?.label
+                    val l = uiState.aiptMonthOptions.lastOrNull()?.label
+                    if (f != null && l != null) "$f – $l" else "Next 6 Months"
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.3.dp, Color(0xFFA855F7).copy(alpha = 0.65f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                            .clickable(onClick = onOpenAiptSixMonth)
+                            .testTag("home_open_aipt_6m_btn")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = Color(0xFFA855F7).copy(alpha = 0.18f),
+                                modifier = Modifier.size(52.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Filled.AutoAwesome,
+                                        contentDescription = "AIPT 6-Month Releases",
+                                        tint = Color(0xFFA855F7),
+                                        modifier = Modifier.size(28.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "AIPT 6-MONTH RADAR • $monthRange",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = Color(0xFFA855F7),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "Marvel, DC & World Upcoming Releases",
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = if (aiptItems.isNotEmpty()) {
+                                        "${aiptItems.size} solicited comics synced • Tap to open dedicated section"
+                                    } else {
+                                        "Marvel, DC, Image, Dark Horse, IDW, BOOM! & Indie • Tap to open"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = Color(0xFFA855F7)
+                            ) {
+                                Text(
+                                    text = "6M",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = Color.White,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    if (aiptItems.isNotEmpty()) {
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            items(aiptItems.take(10), key = { "aipt_home_${it.item.id}" }) { solicit ->
+                                LeaguePortraitCoverCard(
+                                    item = solicit.item,
+                                    isSaved = solicit.item.id in savedMap,
+                                    onToggleSave = { onToggleSaveWorldComic(solicit.item) },
+                                    onClick = { selectedItem = solicit.item }
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -699,6 +877,14 @@ fun WorldVaultScreen(
             item = item,
             savedStatus = savedMap[item.id]?.resolveShelfStatus(),
             historyState = uiState.worldIssueHistoryState,
+            issueCharactersMap = uiState.issueCharactersMap,
+            loadingIssueCharacterIds = uiState.loadingIssueCharacterIds,
+            issueVariantsMap = uiState.issueVariantsMap,
+            issueStoryArcsMap = uiState.issueStoryArcsMap,
+            isReleaseAlertEnabled = item.id in uiState.preferences.alertEnabledIds,
+            priceCurrency = uiState.preferences.priceCurrency,
+            onToggleReleaseAlert = { onToggleReleaseAlert(item) },
+            onLoadCharactersForIssue = onLoadCharactersForIssue,
             onSaveWithStatus = { status -> onSaveWorldComicWithStatus(item, status) },
             onToggleSave = { onToggleSaveWorldComic(item) },
             onRollRandom = {
@@ -1096,12 +1282,55 @@ fun WorldComicCollectorSheet(
     item: WorldComicItem,
     savedStatus: LibraryShelfStatus?,
     historyState: WorldIssueHistoryState,
+    issueCharactersMap: Map<Int, List<ComicCharacterCredit>> = emptyMap(),
+    loadingIssueCharacterIds: Set<Int> = emptySet(),
+    issueVariantsMap: Map<Int, List<ComicVariantCover>> = emptyMap(),
+    issueStoryArcsMap: Map<Int, List<ComicStoryArcRef>> = emptyMap(),
+    isReleaseAlertEnabled: Boolean = false,
+    priceCurrency: PullListCurrency = PullListCurrency.USD,
+    onToggleReleaseAlert: () -> Unit = {},
+    onLoadCharactersForIssue: (Int) -> Unit = {},
     onSaveWithStatus: (LibraryShelfStatus) -> Unit,
     onToggleSave: () -> Unit,
     onRollRandom: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val comicColors = LocalComicColors.current
+    val context = LocalContext.current
+    var selectedIssueIndex by remember(item.id) { mutableStateOf(0) }
+    var previewVariant by remember { mutableStateOf<ComicVariantCover?>(null) }
+
+    val notificationLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            onToggleReleaseAlert()
+        }
+    }
+
+    val editions = (historyState as? WorldIssueHistoryState.Success)?.editions.orEmpty()
+    val selectableEditions = remember(editions) {
+        editions.filter { it.issueId != null || it.characters.isNotEmpty() }
+            .ifEmpty { editions.take(1) }
+    }
+    val activeEdition = selectableEditions.getOrNull(selectedIssueIndex)
+        ?: selectableEditions.firstOrNull()
+    val activeIssueId = activeEdition?.issueId
+    val activeCharacters = activeIssueId?.let { issueCharactersMap[it] }
+        ?: activeEdition?.characters.orEmpty()
+    val activeVariants = remember(item.id, activeIssueId, issueVariantsMap, activeEdition, item.variantCovers) {
+        val fetched = activeIssueId?.let { issueVariantsMap[it] }
+            ?: activeEdition?.variantCovers.orEmpty()
+        (fetched + item.variantCovers).distinctBy { it.imageUrl ?: it.caption }
+    }
+    val activeStoryArcs = remember(item.id, activeIssueId, issueStoryArcsMap, activeEdition, item.storyArcs) {
+        val fetched = activeIssueId?.let { issueStoryArcsMap[it] }
+            ?: activeEdition?.storyArcs.orEmpty()
+        (fetched + item.storyArcs).distinctBy { it.name.lowercase() }
+    }
+    val resolvedPriceUsd = item.priceUsd ?: parsePriceFromText("${item.statsLabel} ${item.genres.joinToString(" ")}")
+    val isCharsLoading = (historyState is WorldIssueHistoryState.Loading) ||
+        (activeIssueId != null && activeIssueId in loadingIssueCharacterIds)
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
@@ -1160,6 +1389,24 @@ fun WorldComicCollectorSheet(
                                 modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
                             )
                         }
+                        resolvedPriceUsd?.let { p ->
+                            val priceTag = if (priceCurrency == PullListCurrency.INR) {
+                                "₹${(p * 85.0).toInt()}"
+                            } else {
+                                "$${String.format(Locale.US, "%.2f", p)}"
+                            }
+                            Surface(
+                                color = comicColors.mint.copy(alpha = 0.2f),
+                                shape = RoundedCornerShape(6.dp)
+                            ) {
+                                Text(
+                                    text = priceTag,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = comicColors.mint,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
                     }
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
@@ -1193,6 +1440,195 @@ fun WorldComicCollectorSheet(
                 style = MaterialTheme.typography.bodyMedium,
                 maxLines = 6,
                 overflow = TextOverflow.Ellipsis
+            )
+
+            // Release Day Alert Button inside Collector Sheet
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = if (isReleaseAlertEnabled) {
+                    comicColors.sundayYellow.copy(alpha = 0.16f)
+                } else {
+                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                },
+                border = BorderStroke(
+                    1.dp,
+                    if (isReleaseAlertEnabled) comicColors.sundayYellow else comicColors.inkBorder
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable {
+                        if (!isReleaseAlertEnabled && Build.VERSION.SDK_INT >= 33) {
+                            val granted = ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.POST_NOTIFICATIONS
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (!granted) {
+                                notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            } else {
+                                onToggleReleaseAlert()
+                            }
+                        } else {
+                            onToggleReleaseAlert()
+                        }
+                    }
+                    .testTag("sheet_release_alert_btn")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = if (isReleaseAlertEnabled) {
+                            Icons.Filled.NotificationsActive
+                        } else {
+                            Icons.Filled.NotificationsNone
+                        },
+                        contentDescription = null,
+                        tint = if (isReleaseAlertEnabled) comicColors.sundayYellow else MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (isReleaseAlertEnabled) {
+                                "Release Day Alert Active"
+                            } else {
+                                "Notify Me on Release Day"
+                            },
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                        )
+                        Text(
+                            text = "Date: ${item.yearOrDate} • Tap to ${if (isReleaseAlertEnabled) "pause" else "enable"} alert & Pull List",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            // Story Arc / Event Order Chips (when indexed)
+            if (activeStoryArcs.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Event & Story Arc Continuity",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        activeStoryArcs.forEach { arc ->
+                            Surface(
+                                color = Color(0xFFA855F7).copy(alpha = 0.16f),
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, Color(0xFFA855F7).copy(alpha = 0.5f))
+                            ) {
+                                Text(
+                                    text = "Arc: ${arc.name}",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = Color(0xFFA855F7),
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Variant Covers & Cover Artists Gallery
+            if (activeVariants.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Palette,
+                            contentDescription = null,
+                            tint = comicColors.sundayYellow,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "Variant Covers & Cover Artists (${activeVariants.size})",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                        )
+                    }
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        items(activeVariants, key = { "${it.caption}_${it.imageUrl ?: it.artist}" }) { variant ->
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                border = BorderStroke(1.dp, comicColors.inkBorder),
+                                modifier = Modifier
+                                    .width(114.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable { previewVariant = variant }
+                                    .testTag("variant_cover_card")
+                            ) {
+                                Column(modifier = Modifier.padding(8.dp)) {
+                                    WorldCoverBox(
+                                        coverUrl = variant.imageUrl ?: item.coverUrl,
+                                        title = variant.caption,
+                                        width = 98.dp,
+                                        height = 136.dp
+                                    )
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Text(
+                                        text = variant.caption,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    variant.artist?.takeIf { it.isNotBlank() }?.let { artist ->
+                                        Text(
+                                            text = artist,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Issue-by-Issue Characters Switcher + Portrait Grid
+            if (selectableEditions.size > 1) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Select Issue for Characters:",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(selectableEditions.take(20).size) { index ->
+                            val ed = selectableEditions[index]
+                            val chipText = ed.issueOrEditionTitle.substringBefore(" •").take(26)
+                            FilterChip(
+                                selected = selectedIssueIndex == index,
+                                onClick = {
+                                    selectedIssueIndex = index
+                                    ed.issueId?.let(onLoadCharactersForIssue)
+                                },
+                                label = { Text(chipText, maxLines = 1) },
+                                modifier = Modifier.testTag("sheet_issue_char_chip_$index")
+                            )
+                        }
+                    }
+                }
+            }
+
+            CharacterCastGridSection(
+                headerTitle = activeEdition?.issueOrEditionTitle ?: item.title,
+                characters = activeCharacters,
+                isLoading = isCharsLoading,
+                emptyMessage = if (item.id.startsWith("ol_") || item.id.startsWith("archive_") || item.id.startsWith("aipt_")) {
+                    "No character credits indexed for this edition. Add COMICVINE_API_KEY in Secrets or tap another issue to inspect."
+                } else {
+                    "No character credits indexed for this issue yet."
+                }
             )
 
             // Live Issues, Editions & Release Dates Section (Metadata Only — No Free Reading)
@@ -1258,10 +1694,24 @@ fun WorldComicCollectorSheet(
                                 )
                             } else {
                                 historyState.editions.take(40).forEach { ed ->
+                                    val selectableIdx = selectableEditions.indexOf(ed)
+                                    val isSelectedForChars = selectableIdx >= 0 && selectableIdx == selectedIssueIndex
+                                    val canInspectCharacters = selectableIdx >= 0
                                     Surface(
                                         shape = RoundedCornerShape(10.dp),
                                         color = MaterialTheme.colorScheme.surface,
-                                        modifier = Modifier.fillMaxWidth()
+                                        border = if (isSelectedForChars) {
+                                            BorderStroke(1.2.dp, comicColors.sundayYellow)
+                                        } else null,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable(enabled = canInspectCharacters) {
+                                                if (selectableIdx >= 0) {
+                                                    selectedIssueIndex = selectableIdx
+                                                    ed.issueId?.let(onLoadCharactersForIssue)
+                                                }
+                                            }
                                     ) {
                                         Column(modifier = Modifier.padding(10.dp)) {
                                             Row(
@@ -1290,11 +1740,28 @@ fun WorldComicCollectorSheet(
                                                 }
                                             }
                                             Spacer(modifier = Modifier.height(2.dp))
-                                            Text(
-                                                text = ed.publisherOrDetail,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = ed.publisherOrDetail,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.weight(1f),
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                if (canInspectCharacters) {
+                                                    Spacer(modifier = Modifier.width(6.dp))
+                                                    Text(
+                                                        text = if (isSelectedForChars) "Viewing Cast" else "View Characters",
+                                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                                        color = if (isSelectedForChars) comicColors.sundayYellow else MaterialTheme.colorScheme.primary
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1363,6 +1830,42 @@ fun WorldComicCollectorSheet(
             Spacer(modifier = Modifier.height(16.dp))
         }
     }
+
+    previewVariant?.let { variant ->
+        AlertDialog(
+            onDismissRequest = { previewVariant = null },
+            confirmButton = {
+                TextButton(onClick = { previewVariant = null }) {
+                    Text("Close")
+                }
+            },
+            title = { Text(variant.caption) },
+            text = {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    AsyncImage(
+                        model = variant.imageUrl ?: item.coverUrl,
+                        contentDescription = variant.caption,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(340.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                    )
+                    variant.artist?.takeIf { it.isNotBlank() }?.let { artist ->
+                        Text(
+                            text = artist,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        )
+    }
 }
 
 @Composable
@@ -1414,6 +1917,7 @@ fun WorldComicCard(
     val comicColors = LocalComicColors.current
     val badgeColor = when (item.source) {
         WorldSource.COMICVINE -> comicColors.sundayYellow
+        WorldSource.AIPT_SOLICITS -> Color(0xFFA855F7)
         WorldSource.PUBLIC_DOMAIN -> Color(0xFFA1887F)
         WorldSource.WORLD_CATALOG -> comicColors.mint
         WorldSource.UPCOMING -> Color(0xFF2DD4BF)

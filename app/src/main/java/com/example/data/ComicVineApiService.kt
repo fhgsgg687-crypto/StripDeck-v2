@@ -39,7 +39,17 @@ data class ComicVineResourceDto(
     @Json(name = "count_of_issues") val countOfIssues: Int? = null,
     @Json(name = "start_year") val startYear: String? = null,
     @Json(name = "site_detail_url") val siteDetailUrl: String? = null,
-    @Json(name = "person_credits") val personCredits: List<ComicVinePersonCreditDto> = emptyList()
+    @Json(name = "real_name") val realName: String? = null,
+    @Json(name = "person_credits") val personCredits: List<ComicVinePersonCreditDto> = emptyList(),
+    @Json(name = "character_credits") val characterCredits: List<ComicVineNamedRefDto> = emptyList(),
+    @Json(name = "associated_images") val associatedImages: List<ComicVineAssocImageDto> = emptyList(),
+    @Json(name = "story_arc_credits") val storyArcCredits: List<ComicVineNamedRefDto> = emptyList()
+)
+
+data class ComicVineAssocImageDto(
+    @Json(name = "original_url") val originalUrl: String? = null,
+    val caption: String? = null,
+    val tags: String? = null
 )
 
 data class ComicVineImageDto(
@@ -90,17 +100,30 @@ interface ComicVineApiService {
         @Query("field_list") fieldList: String = DETAIL_FIELD_LIST
     ): ComicVineSingleResponse
 
+    @GET("characters/")
+    suspend fun getCharacters(
+        @Query("api_key") apiKey: String,
+        @Query("format") format: String = "json",
+        @Query("filter") filter: String? = null,
+        @Query("limit") limit: Int = 20,
+        @Query("offset") offset: Int = 0,
+        @Query("field_list") fieldList: String = CHARACTER_FIELD_LIST
+    ): ComicVineListResponse
+
     companion object {
         private const val BASE_URL = "https://comicvine.gamespot.com/api/"
 
         const val DEFAULT_FIELD_LIST =
-            "id,name,issue_number,cover_date,store_date,description,deck,image,volume,publisher,resource_type,count_of_issues,start_year,site_detail_url"
+            "id,name,issue_number,cover_date,store_date,description,deck,image,volume,publisher,resource_type,count_of_issues,start_year,site_detail_url,real_name"
 
         const val ISSUE_FIELD_LIST =
             "id,name,issue_number,cover_date,store_date,description,deck,image,volume,site_detail_url"
 
         const val DETAIL_FIELD_LIST =
-            "id,name,issue_number,cover_date,store_date,description,deck,image,volume,person_credits,site_detail_url"
+            "id,name,issue_number,cover_date,store_date,description,deck,image,volume,person_credits,character_credits,associated_images,story_arc_credits,site_detail_url"
+
+        const val CHARACTER_FIELD_LIST =
+            "id,name,real_name,deck,image,publisher,site_detail_url"
 
         fun create(): ComicVineApiService {
             val client = OkHttpClient.Builder()
